@@ -14,12 +14,15 @@ import {moveToLaunchWorkspace} from './lib/fullscreen-launch.js';
 import {TilerSettings} from './lib/settings.js';
 import {StartupGuard} from './lib/startup.js';
 import {WindowManager} from './lib/window-manager.js';
+import {DesktopEffects} from './ui/desktop-effects.js';
+import {OverviewClarity} from './ui/overview-clarity.js';
 import {DropHint} from './ui/drop-hint.js';
 import {FloatingPanel} from './ui/floating-panel.js';
 import {NativeEffects} from './ui/native-effects.js';
 import {FocusBorder} from './ui/focus-border.js';
 import {QuickSettingsToggle} from './ui/quick-settings.js';
 import {RestoreLayoutButton} from './ui/restore-button.js';
+import {ResizeDivider} from './ui/resize-divider.js';
 import {SendBackButton} from './ui/send-back-button.js';
 import {WorkspaceNumbers} from './ui/workspace-numbers.js';
 import {WindowAnimator} from './ui/window-animator.js';
@@ -60,10 +63,12 @@ export default class AutoTilerExtension extends Extension {
         this._full = true;
         this._animator = new WindowAnimator();
         this._dropHint = null;
+        this._resizeDivider = null;
         this._manager = new WindowManager(this._createHost(), this._settings);
         console.log(`[auto-tiler] v${this.metadata['version-name']} activada; tiling=${this._settings.tilingEnabled}, ` +
             `limite=${this._settings.maxWindows}`);
-        this._manager.enable(this._savedOrder ?? []);
+        this._manager.enable(this._savedOrder ?? [], this._savedFullscreen ?? []);
+        this._savedFullscreen = null;
         this._healId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
             this._manager?.heal();
             return GLib.SOURCE_CONTINUE;
@@ -101,11 +106,29 @@ export default class AutoTilerExtension extends Extension {
             () => new QuickSettingsToggle(this._settings.gsettings, this.path),
             () => new RestoreLayoutButton(this._manager, this._settings),
             () => new SendBackButton(this._manager),
-            () => new FloatingPanel(this._settings, {startupBusy: () => this._startupGuard.active()}),
+            () => new FloatingPanel(this._settings, {
+                startupBusy: () => this._startupGuard.active(),
+                pendingOpeningUnmaximize: win => this._manager?.hasPendingOpeningUnmaximize(win) ?? false,
+            }),
+            () => new OverviewClarity(this._settings.gsettings, Main.overview, global.window_manager,
+                () => global.get_window_actors()),
+            () => new DesktopEffects(this._settings.gsettings, () => !this._startupGuard.active(),
+                win => this._animator.cancel(win)),
             () => new NativeEffects(this._settings, win => this._manager?.restoreSolo(win) ?? false,
                 win => this._manager?.soloRestoreTarget(win) ?? null,
                 () => this._startupGuard.active()),
-            () => new FocusBorder(this._settings, win => this._animator?.isRunning(win) ?? false),
+            () => (this._resizeDivider = new ResizeDivider(this._manager,
+                () => this._settings.resizeJelly && this._settings.animationsEnabled &&
+                    !this._startupGuard.active() && this._animator.allowed(),
+                () => this._settings.debugLog, {
+                    showGrip: () => this._settings.resizeGrip, settings: this._settings.gsettings,
+                    reflowAllowed: () => this._settings.animationsEnabled &&
+                        !this._startupGuard.active() && this._animator.allowed(),
+                })),
+            () => new FocusBorder(this._settings, win =>
+                Boolean(this._resizeDivider?.visual.has(win) || this._animator?.isRunning(win) ||
+                    this._animator?.continuityFrame(win)),
+                win => this._animator?.continuityFrame(win)),
             () => {
                 const border = this._ui.find(piece => piece instanceof FocusBorder);
                 this._dropHint = new DropHint(this._settings, () => border?.colors() ??
@@ -153,6 +176,7 @@ export default class AutoTilerExtension extends Extension {
             Main.sessionMode.disconnect(this._modeId);
         this._modeId = 0;
         this._stopFull();
+        this._savedFullscreen = null;
         this._numbers?.destroy();
         this._numbers = null;
         this._keyboard = null;
@@ -182,6 +206,7 @@ export default class AutoTilerExtension extends Extension {
         }
         this._ui = null;
         this._dropHint = null;
+        this._resizeDivider = null;
 
         if (this._fullscreenId)
             global.display.disconnect(this._fullscreenId);
@@ -201,6 +226,7 @@ export default class AutoTilerExtension extends Extension {
         this._effects = null;
 
         this._savedOrder = this._manager?.exportOrder() ?? this._savedOrder;
+        this._savedFullscreen = this._manager?.exportFullscreenWorkspaces() ?? null;
         this._manager?.destroy();
         this._manager = null;
         this._animator?.cancelAll();
@@ -261,6 +287,7 @@ export default class AutoTilerExtension extends Extension {
             }),
             // Espaço que a barra flutuante deixaria no topo se estivesse flutuante (0 se já o está a ocupar).
             barInset: (monitor, area) => this._ui?.find(piece => piece instanceof FloatingPanel)?.dockedInset(monitor, area) ?? 0,
+            refreshFloatingPanel: () => this._ui?.find(piece => piece instanceof FloatingPanel)?.refresh(),
             listWindows: () => global.get_window_actors()
                 .map(actor => actor.meta_window)
                 .filter(win => win !== null),
@@ -287,9 +314,19 @@ export default class AutoTilerExtension extends Extension {
                     timestamp: global.get_current_time(),
                 });
             },
+            activateWorkspace: workspace => workspace.activate(global.get_current_time()),
             inFullscreen: () => Main.layoutManager.monitors.some(m => m.inFullscreen),
             showDropHint: rect => this._dropHint?.show(rect),
             hideDropHint: () => this._dropHint?.hide(),
+            overviewVisible: () => Main.overview.visible,
+            dividersChanged: () => this._resizeDivider?.refresh(),
+            dividerInterrupted: () => this._resizeDivider?.interrupt(),
+            previewDivider: moves => this._resizeDivider?.visual.preview(moves),
+            releaseDivider: (moves, axis) => this._resizeDivider?.visual.release(moves, axis),
+            dividerBlockers: group => global.get_window_actors()
+                .filter(actor => actor.mapped && actor.meta_window && !group.includes(actor.meta_window) &&
+                    !actor.meta_window.minimized && actor.meta_window.showing_on_its_workspace())
+                .map(actor => actor.meta_window.get_frame_rect()),
             // Há um arrasto/redimensionamento do utilizador a decorrer?
             // GNOME 51 removeu get_grab_op do Display: usa os sinais do Mutter.
             setGrabActive: active => { windowGrabActive = active; },
@@ -346,7 +383,11 @@ export default class AutoTilerExtension extends Extension {
             },
             startupBusy: () => this._startupGuard.active(),
             animationsAllowed: () => !this._startupGuard.active() && animator.allowed(),
-            animateWindow: (win, from, to, ms, fade, soft, wait) => animator.animate(win, from, to, ms, fade, soft, wait),
+            animateWindow: (win, from, to, ms, fade, soft, wait, visible) =>
+                animator.animate(win, from, to, ms, fade, soft, wait, visible),
+            captureWindowInsets: win => animator.captureInsets(win),
+            captureWindowMotion: (win, frame) => animator.captureMotion(win, frame),
+            visualFrame: win => animator.visualFrame(win),
             activate: win => win.activate(global.get_current_time()),
             setOpacity: (win, value) => {
                 const actor = win.get_compositor_private();

@@ -77,14 +77,38 @@
 
     <key name="resize-preview" type="b">
       <default>true</default>
-      <summary>Esticar as vizinhas ao redimensionar (experimental)</summary>
-      <description>Ao arrastar uma aresta, as janelas vizinhas só se esticam/encolhem visualmente; o tamanho real é aplicado quando largas o rato.</description>
+      <summary>Redimensionamento elástico</summary>
+      <description>Ao arrastar uma divisão interna, as janelas só esticam visualmente; o tamanho real é aplicado ao largar.</description>
+    </key>
+
+    <key name="resize-grip" type="b">
+      <default>true</default>
+      <summary>Mostrar indicador de redimensionamento</summary>
+      <description>Mostra um tracinho na divisão. Ocultá-lo não desactiva o arrasto.</description>
+    </key>
+
+    <key name="resize-jelly" type="b">
+      <default>true</default>
+      <summary>Efeito gelatinoso ao largar</summary>
+      <description>Pequeno ressalto ao soltar a divisão. Não altera a pré-visualização durante o arrasto.</description>
     </key>
 
     <key name="swap-on-drag" type="b">
       <default>true</default>
       <summary>Trocar janelas ao arrastar</summary>
       <description>Arrastar uma janela em tiling para cima de outra troca-as de lugar.</description>
+    </key>
+    <key name="clear-overview-previews" type="b">
+      <default>true</default>
+      <summary>Manter as pré-visualizações nítidas em Atividades</summary>
+    </key>
+    <key name="wobbly-drag" type="b">
+      <default>false</default>
+      <summary>Janelas elásticas ao arrastar</summary>
+    </key>
+    <key name="genie-minimize" type="b">
+      <default>false</default>
+      <summary>Minimizar ao estilo do Mac</summary>
     </key>
     <key name="animations-enabled" type="b">
       <default>true</default>
@@ -143,19 +167,19 @@
     </key>
 
     <key name="animation-duration" type="i">
-      <default>320</default>
+      <default>270</default>
       <range min="50" max="600"/>
       <summary>Duração das animações (ms)</summary>
     </key>
 
     <key name="open-fade-duration" type="i">
-      <default>380</default>
+      <default>190</default>
       <range min="100" max="1500"/>
       <summary>Duração do fade ao abrir janelas (ms)</summary>
     </key>
 
     <key name="focus-border-fade-duration" type="i">
-      <default>320</default>
+      <default>165</default>
       <range min="80" max="1000"/>
       <summary>Duração do fade da borda (ms)</summary>
     </key>
@@ -220,7 +244,7 @@
     </key>
 
     <key name="focus-border-slide-duration" type="i">
-      <default>240</default>
+      <default>175</default>
       <range min="80" max="800"/>
       <summary>Duração do deslize da borda (ms)</summary>
     </key>
@@ -274,6 +298,12 @@
       <default>false</default>
       <summary>Barra superior flutuante</summary>
       <description>A barra superior fica afastada das margens, com os cantos arredondados; em fullscreen volta a ficar colada ao topo.</description>
+    </key>
+
+    <key name="floating-panel-islands" type="b">
+      <default>false</default>
+      <summary>Ilhas na barra flutuante</summary>
+      <description>Desenha fundos separados atrás dos grupos da esquerda, do centro e da direita, apenas enquanto a barra flutua.</description>
     </key>
 
     <key name="floating-panel-bms-backup" type="s">

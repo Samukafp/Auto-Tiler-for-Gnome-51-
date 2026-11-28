@@ -6,7 +6,8 @@ import St from 'gi://St';
 
 const POLL_MS = 16;
 const WAIT_MS = 192;
-const MOTION_MS = 145;
+const MOTION_MS = 130;
+const REVEAL_MS = 60;
 const MAX_BUFFER_BORDER = 64; // CSD pode ganhar/perder margens invisíveis ao restaurar.
 const EPSILON = 3;
 const HOLD_OPACITY = 1;
@@ -82,7 +83,8 @@ export class SoloRestore {
                 close(actor.get_width(), buffer.width) && close(actor.get_height(), buffer.height) &&
                 buffer.width >= frame.width - EPSILON && buffer.height >= frame.height - EPSILON &&
                 buffer.width <= frame.width + MAX_BUFFER_BORDER && buffer.height <= frame.height + MAX_BUFFER_BORDER;
-            const key = ready ? [frame.x, frame.y, frame.width, frame.height, buffer.width, buffer.height].join(',') : null;
+            const key = ready ? [frame.x, frame.y, frame.width, frame.height,
+                buffer.x, buffer.y, buffer.width, buffer.height].join(',') : null;
             const stable = key && key === entry.readyKey;
             entry.readyKey = key;
             if (!stable)
@@ -96,14 +98,15 @@ export class SoloRestore {
             }
             entry.started = true;
             // Independent watchdog in case another extension interrupts the transition.
-            entry.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MOTION_MS + 90, () => {
+            entry.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MOTION_MS + REVEAL_MS + 90, () => {
                 entry.source = 0;
                 this._finish(entry);
                 return GLib.SOURCE_REMOVE;
             });
             snapshot.ease({x: frame.x, y: frame.y, scale_x: frame.width / entry.width,
                 scale_y: frame.height / entry.height, duration: MOTION_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC, onStopped: () => this._finish(entry)});
+                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                onStopped: finished => finished ? this._reveal(entry, frame) : this._finish(entry)});
         } catch (e) {
             console.error('[auto-tiler] animação ao restaurar:', e);
             // This callback is already ending; only remove a separate watchdog.
@@ -112,6 +115,28 @@ export class SoloRestore {
             this._finish(entry);
         }
         return GLib.SOURCE_REMOVE;
+    }
+
+    _reveal(entry, frame) {
+        if (this._entry !== entry)
+            return;
+        const {actor, win, snapshot, parent} = entry;
+        try {
+            const current = win.get_frame_rect();
+            if (!actor.mapped || actor.get_parent() !== parent || actor.opacity !== HOLD_OPACITY ||
+                ['x', 'y', 'width', 'height'].some(key => Math.abs(current[key] - frame[key]) > EPSILON)) {
+                this._finish(entry);
+                return;
+            }
+            // The drawing is now aligned. Reveal the real window under the snapshot
+            // so that decorations and rounded corners do not appear on a cut.
+            actor.opacity = 255;
+            entry.dimmed = false;
+            snapshot.ease({opacity:0, duration:REVEAL_MS, mode:Clutter.AnimationMode.EASE_OUT_QUAD,
+                onStopped: () => this._finish(entry)});
+        } catch {
+            this._finish(entry);
+        }
     }
 
     _finish(entry, actorGone = false) {
@@ -136,8 +161,8 @@ export class SoloRestore {
         }
     }
 
-    cancel() {
-        if (this._entry)
+    cancel(actor = null) {
+        if (this._entry && (!actor || actor === this._entry.actor))
             this._finish(this._entry);
     }
 }

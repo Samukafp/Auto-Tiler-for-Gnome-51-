@@ -7,13 +7,17 @@
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
+import {motionEnabled, transformedFrame} from '../lib/motion.js';
 
 const WAIT_OPEN_MS = 500; // aberturas: apps lentas (Nautilus) demoram a assumir o tamanho do tiling
-const SETTLE_MS = 160; // aberturas: o tamanho tem de se manter estável este tempo antes de aparecer
+const SETTLE_MS = 64; // poucos frames estáveis, sem uma pausa visível na abertura
 // aberturas: terminais e outras apps ajustam-se a uma grelha (não chegam ao pixel exacto do slot)
 const OPEN_TOLERANCE_PX = 24;
 const WAIT_MS = 120;
-const WAIT_RESIZE_MS = 400; // mudança de tamanho: espera que a app redesenhe (apps GTK4/Firefox demoram)
+const FADE_OUT_WAIT_MS = 48;
+const WAIT_RESIZE_MS = 250; // mudança de tamanho: espera que a app redesenhe (apps GTK4/Firefox demoram)
+
+const OWNED_TRANSFORMS = ['translation-x', 'translation-y', 'scale-x', 'scale-y'];
 
 export class WindowAnimator {
     constructor() {
@@ -23,7 +27,7 @@ export class WindowAnimator {
     /** Respeita a definição de animações do GNOME. */
     allowed() {
         try {
-            return St.Settings.get().enable_animations;
+            return motionEnabled(null, St.Settings.get(), St.ReducedMotion?.REDUCE);
         } catch {
             return false;
         }
@@ -34,7 +38,11 @@ export class WindowAnimator {
      *   antes disso o actor ainda mostra a janela no sítio ANTIGO e a transformação aparecia
      *   deslocada para o lado oposto durante alguns frames (a janela "piscava" noutro canto).
      */
-    animate(win, from, to, ms, fade = false, soft = false, wait = false) {
+    animate(win, from, to, ms, fade = false, soft = false, wait = false, visible = null) {
+        if (visible) {
+            this._visibleReturn(win, from, to, ms, visible.insets);
+            return;
+        }
         const actor = win.get_compositor_private();
         if (!actor || to.width <= 0 || to.height <= 0)
             return;
@@ -51,23 +59,24 @@ export class WindowAnimator {
             return;
         }
         if (previous && previous.actor === actor && previous.pending) {
-            this._abortPending(previous);
-            this._running.delete(win);
+            if (previous.visible) {
+                this.cancel(win);
+            } else {
+                this._abortPending(previous);
+                this._running.delete(win);
+            }
             // Abertura interrompida a meio da espera: a janela estava escondida (opacidade 0);
             // se a nova animação não desvanece, ficaria invisível para sempre.
             if (previous.fade === 0 && fade === false)
                 actor.opacity = 255;
         } else if (previous && previous.actor === actor) {
-            from = {
-                x: previous.to.x + actor.translation_x,
-                y: previous.to.y + actor.translation_y,
-                width: previous.to.width * actor.scale_x,
-                height: previous.to.height * actor.scale_y,
-            };
+            if (!previous.visible)
+                from = transformedFrame(previous.to, actor);
             const opacityNow = actor.opacity;
-            actor.disconnect(previous.destroyId);
-            actor.remove_all_transitions();
             this._running.delete(win);
+            actor.disconnect(previous.destroyId);
+            this._stopOwned(previous);
+            actor.set_pivot_point(...previous.pivot);
             // O fade da animação anterior NÃO se corta: continua a partir da opacidade que tem
             // (cortá-lo para 255 fazia a janela "estalar" a meio de aparecer).
             if (previous.fade !== false && fade === false && opacityNow < 255)
@@ -102,6 +111,8 @@ export class WindowAnimator {
                 this._running.delete(win);
                 if (fade === 0)
                     from = {...entry.to}; // abertura: só fade, sem movimento
+                else if (fade === 'out' && !this._ready(win, actor, entry.to, tol))
+                    from = {...entry.to}; // envio para trás: não esticar um buffer antigo
                 this._begin(win, actor, from, entry.to, ms, fade, soft);
             };
             const open = fade === 0;
@@ -134,16 +145,124 @@ export class WindowAnimator {
                     return GLib.SOURCE_REMOVE;
                 });
             }
-            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, fade === 0 ? WAIT_OPEN_MS : (soft ? WAIT_MS : WAIT_RESIZE_MS), () => {
+            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, fade === 0 ? WAIT_OPEN_MS : fade === 'out' ? FADE_OUT_WAIT_MS : (soft ? WAIT_MS : WAIT_RESIZE_MS), () => {
                 entry.timeoutId = 0;
-                if (fade === 0)
-                    console.log(`[auto-tiler] abertura: tempo esgotado (${win.get_wm_class()}), aparece mesmo sem estar no tamanho final`);
-                go();
+                if (fade === 0 || fade === 'out' || this._ready(win, actor, entry.to, tol))
+                    go();
+                else
+                    this.cancel(win); // não reproduzir tarde uma animação de um tamanho já ultrapassado
                 return GLib.SOURCE_REMOVE;
             });
             return;
         }
         this._begin(win, actor, from, to, ms, fade, soft);
+    }
+
+    captureInsets(win, frame = win.get_frame_rect()) {
+        const actor = win.get_compositor_private();
+        if (!actor || !actor.mapped || actor.width <= 0 || actor.height <= 0)
+            return null;
+        return {x:frame.x - actor.x, y:frame.y - actor.y,
+            width:actor.width - frame.width, height:actor.height - frame.height};
+    }
+
+    captureMotion(win, frame) {
+        try {
+            const actor = win.get_compositor_private();
+            if (!actor?.mapped || actor.__animationInfo || actor.opacity !== 255 ||
+                actor.get_transition?.('opacity'))
+                return null;
+            const pending = this._running.get(win);
+            if (pending?.visible && pending.pending && pending.actor === actor)
+                return {from:{...pending.source}, insets:pending.insets};
+            const insets = this.captureInsets(win, frame);
+            if (!insets || insets.width < -3 || insets.height < -3 ||
+                insets.width > 64 || insets.height > 64)
+                return null; // não inferir sombras a partir de um buffer ainda desfasado
+            return {from:transformedFrame(frame, actor), insets};
+        } catch {
+            return null;
+        }
+    }
+
+    _visibleReturn(win, from, to, ms, insets) {
+        // A return must never inherit an opening fade or hide a client buffer.
+        this.cancel(win);
+        const actor = win.get_compositor_private();
+        if (!actor?.mapped || actor.__animationInfo || actor.opacity !== 255 || win.minimized || win.is_fullscreen())
+            return;
+
+        const entry = {actor, to:{...to}, pending:true, ids:[], fade:false,
+            visible:true, source:{...from}, insets, win, winIds:[], timeoutId:0, pivot:actor.get_pivot_point()};
+        entry.destroyId = actor.connect('destroy', () => {
+            this._abortPending(entry);
+            this._running.delete(win);
+        });
+        this._running.set(win, entry);
+        const hold = frame => {
+            if (frame.width <= 0 || frame.height <= 0 || actor.width <= 0 || actor.height <= 0)
+                return;
+            actor.set_pivot_point((frame.x - actor.x) / actor.width, (frame.y - actor.y) / actor.height);
+            actor.set({translation_x:from.x - frame.x, translation_y:from.y - frame.y,
+                scale_x:from.width/frame.width,scale_y:from.height/frame.height});
+        };
+        const finishHolding = () => {
+            if (this._running.get(win) !== entry)
+                return;
+            this._abortPending(entry);
+            entry.pending = false;
+            entry.destroyId = actor.connect('destroy', () => this._running.delete(win));
+            hold(win.get_frame_rect());
+            actor.ease({translation_x:0,translation_y:0,scale_x:1,scale_y:1,
+                mode:Clutter.AnimationMode.EASE_OUT_CUBIC,duration:ms,
+                onStopped: () => {
+                    if (this._running.get(win) === entry)
+                        this._finish(win, entry);
+                }});
+        };
+        const isReady = () => this._ready(win, actor, to, 3);
+        const preview = () => {
+            try {
+                if (!actor.mapped || actor.__animationInfo || win.minimized || win.is_fullscreen()) {
+                    this.cancel(win);
+                } else if (isReady()) {
+                    finishHolding();
+                } else if (insets) {
+                    hold({x:actor.x+insets.x,y:actor.y+insets.y,
+                        width:actor.width-insets.width,height:actor.height-insets.height});
+                }
+            } catch (e) {
+                this.cancel(win);
+                console.error('[auto-tiler] regresso à grelha:', e);
+            }
+        };
+        try {
+            for (const name of ['notify::x','notify::y','notify::width','notify::height'])
+                entry.ids.push(actor.connect(name, preview));
+            if (win.connect) {
+                for (const name of ['position-changed', 'size-changed'])
+                    entry.winIds.push(win.connect(name, preview));
+            }
+            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAIT_RESIZE_MS, () => {
+                entry.timeoutId = 0;
+                // On a slow client, prefer the real visible geometry to a
+                // second delayed move from an old position. The final check
+                // covers an allocation that didn't emit a position signal.
+                try {
+                    if (isReady() && actor.mapped && !actor.__animationInfo && !win.minimized && !win.is_fullscreen())
+                        finishHolding();
+                    else
+                        this.cancel(win);
+                } catch {
+                    this.cancel(win);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+            preview();
+        } catch (e) {
+            this.cancel(win);
+            console.error('[auto-tiler] regresso à grelha:', e);
+        }
     }
 
     /** O actor já mostra a geometria nova (frame e posição do buffer confirmados)? */
@@ -157,9 +276,11 @@ export class WindowAnimator {
                 // (inclui sombras, nunca é menor que a janela): se não cobre o destino, a app ainda
                 // não redimensionou e a janela veria-se pequena.
                 buffer.width >= to.width - tol && buffer.height >= to.height - tol &&
+                buffer.width <= frame.width + 64 && buffer.height <= frame.height + 64 &&
+                Math.abs(actor.width - buffer.width) <= 3 && Math.abs(actor.height - buffer.height) <= 3 &&
                 Math.abs(actor.x - buffer.x) <= 1 && Math.abs(actor.y - buffer.y) <= 1;
         } catch {
-            return true;
+            return false;
         }
     }
 
@@ -172,6 +293,14 @@ export class WindowAnimator {
             }
         }
         entry.ids = [];
+        for (const id of entry.winIds ?? []) {
+            try {
+                entry.win.disconnect(id);
+            } catch {
+                // janela já destruída
+            }
+        }
+        entry.winIds = [];
         if (entry.timeoutId)
             GLib.Source.remove(entry.timeoutId);
         entry.timeoutId = 0;
@@ -187,10 +316,12 @@ export class WindowAnimator {
 
     _begin(win, actor, from, to, ms, fade, soft) {
         const destroyId = actor.connect('destroy', () => this._running.delete(win));
-        this._running.set(win, {actor, destroyId, fade, to: {...to}});
+        const entry = {actor, destroyId, fade, to:{...to}, pivot:actor.get_pivot_point()};
+        this._running.set(win, entry);
 
         // O pivô fica no canto superior esquerdo do actor.
-        actor.set_pivot_point(0, 0);
+        actor.set_pivot_point((to.x - actor.x) / Math.max(1, actor.width),
+            (to.y - actor.y) / Math.max(1, actor.height));
         actor.set({
             translation_x: from.x - to.x,
             translation_y: from.y - to.y,
@@ -208,7 +339,7 @@ export class WindowAnimator {
             // 'soft' (aparecer): arranca devagar e acaba devagar, para o desvanecer se ver bem;
             // o ease-out cubic dos movimentos faz quase tudo nos primeiros 150 ms.
             mode: soft ? Clutter.AnimationMode.EASE_IN_OUT_QUAD : Clutter.AnimationMode.EASE_OUT_CUBIC,
-            onStopped: () => this._finish(win),
+            onStopped: () => this._finish(win, entry),
         };
         if (fade === 'out') {
             // Inverso de aparecer: vai até ao slot enquanto desvanece.
@@ -220,8 +351,21 @@ export class WindowAnimator {
         actor.ease(target);
     }
 
-    /** Há uma animação NOSSA a decorrer nesta janela? (a borda só a acompanha nesse caso) */
-    /** Há alguma animação NOSSA (a decorrer ou à espera de arrancar) nesta janela? */
+    continuityFrame(win) {
+        const entry = this._running.get(win);
+        return entry?.visible && entry.pending ? entry.source : null;
+    }
+
+    visualFrame(win) {
+        const entry = this._running.get(win);
+        if (!entry || !entry.actor.mapped || entry.actor.opacity <= 1)
+            return null;
+        if (entry.pending)
+            return entry.visible ? entry.source : null;
+        return transformedFrame(entry.to, entry.actor);
+    }
+
+    /** Há alguma animação nossa a decorrer ou à espera de um buffer? */
     isBusy(win) {
         return this._running.has(win);
     }
@@ -239,13 +383,18 @@ export class WindowAnimator {
         try {
             if (entry.pending) {
                 this._abortPending(entry);
+                if (entry.visible) {
+                    this._reset(entry.actor, false);
+                    entry.actor.set_pivot_point(...entry.pivot);
+                }
                 if (entry.fade !== false)
                     entry.actor.opacity = 255; // ficou escondida à espera de arrancar
                 return;
             }
             entry.actor.disconnect(entry.destroyId);
-            entry.actor.remove_all_transitions();
+            this._stopOwned(entry);
             this._reset(entry.actor, entry.fade);
+            entry.actor.set_pivot_point(...entry.pivot);
         } catch {
             // actor já destruído
         }
@@ -256,17 +405,24 @@ export class WindowAnimator {
             this.cancel(win);
     }
 
-    _finish(win) {
-        const entry = this._running.get(win);
-        if (!entry)
+    _finish(win, entry) {
+        if (this._running.get(win) !== entry)
             return;
         this._running.delete(win);
         try {
             entry.actor.disconnect(entry.destroyId);
             this._reset(entry.actor, entry.fade);
+            entry.actor.set_pivot_point(...entry.pivot);
         } catch {
             // actor já destruído
         }
+    }
+
+    _stopOwned(entry) {
+        for (const prop of OWNED_TRANSFORMS)
+            entry.actor.remove_transition(prop);
+        if (entry.fade !== false)
+            entry.actor.remove_transition('opacity');
     }
 
     _reset(actor, fade = false) {

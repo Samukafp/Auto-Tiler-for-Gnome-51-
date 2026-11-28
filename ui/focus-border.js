@@ -13,11 +13,15 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {WallpaperColors} from './wallpaper-colors.js';
 import {gradientAt, parseColor, perimeterPoints, phaseAt} from '../lib/border-path.js';
+import {motionEnabled, transformedFrame, travelDuration} from '../lib/motion.js';
 
 const FRAME_MS = 33;
+// Both the built-in effect and the standalone Compiz extension paint a
+// deformable mesh, leaving the compositor's original window rectangle intact.
+const WOBBLE_EFFECTS = ['auto-tiler-drag-wobble', 'wobbly-compiz-effect'];
 // Tempo mínimo desde o 'map' da janela antes de mostrar a borda: cobre a animação de abrir do Shell.
-const MAP_SETTLE_MS = 450;
-const FADE_IN_MS = 320;
+const MAP_SETTLE_MS = 160;
+const FADE_IN_MS = 165;
 // Sinais de estado do Mutter (fullscreen, maximizar...): nunca mexer em actores/ordem das janelas dentro deles
 // (sair de fullscreen a meio de uma reordenação fazia o Shell crashar); adia-se para depois.
 const STATE_SIGNALS = ['notify::fullscreen', 'notify::maximized-horizontally', 'notify::maximized-vertically',
@@ -25,8 +29,10 @@ const STATE_SIGNALS = ['notify::fullscreen', 'notify::maximized-horizontally', '
 const MIRROR_PROPS = ['visible', 'opacity', 'scale-x', 'scale-y', 'translation-x', 'translation-y'];
 
 export class FocusBorder {
-    constructor(settings, isAnimating = () => false) {
+    constructor(settings, isAnimating = () => false, continuityFrame = () => null) {
         this._isAnimating = isAnimating;
+        this._continuityFrame = continuityFrame;
+        this._system = St.Settings.get();
         this._settings = settings;
         this._area = new St.DrawingArea({visible: false, reactive: false});
         this._area.connect('repaint', area => this._paint(area));
@@ -41,6 +47,7 @@ export class FocusBorder {
         this._displaySignals = [];
         this._timerId = 0;
         this._guardId = 0;
+        this._wobbleWaitId = 0;
         this._wallpaper = new WallpaperColors(() => this._update());
         this._points = null;
         this._pointsKey = '';
@@ -50,6 +57,8 @@ export class FocusBorder {
         // Menus e pop-ups da janela ficam POR CIMA dela: a borda tem de ficar logo acima da
         // janela e abaixo deles, também depois de qualquer reordenação das janelas.
         this._listen(global.display, 'restacked', () => this._restack());
+        for (const signal of ['grab-op-begin', 'grab-op-end'])
+            this._listen(global.display, signal, () => this._updateLater());
         this._mapId = global.window_manager.connect('map', (_wm, actor) => {
             const meta = actor.meta_window;
             if (meta)
@@ -76,8 +85,15 @@ export class FocusBorder {
         this._listen(global.workspace_manager, 'workspace-switched', () => this._update());
         this._listen(Main.overview, 'showing', () => this._update());
         this._listen(Main.overview, 'hidden', () => this._update());
+        this._listen(this._system, 'notify::enable-animations', () => this._update());
+        if (St.ReducedMotion)
+            this._listen(this._system, 'notify::reduced-motion', () => this._update());
         this._changedId = settings.gsettings.connect('changed', () => this._update());
         this._follow();
+    }
+
+    _motion() {
+        return motionEnabled(this._settings, this._system, St.ReducedMotion?.REDUCE);
     }
 
     _hideArea() {
@@ -98,7 +114,8 @@ export class FocusBorder {
      */
     _applyOpacity(win, actor, wasVisible) {
         if (this._isAnimating(win)) {
-            this._area.remove_all_transitions();
+            if (this._fading)
+                this._area.remove_transition('opacity');
             this._fading = false;
             this._area.opacity = actor.opacity;
             return;
@@ -107,7 +124,7 @@ export class FocusBorder {
         if (!wasVisible || this._fadeWins.has(win)) {
             const fade = this._fadeWins.has(win) || this._settings.focusBorderFadeOnFocus;
             this._fadeWins.delete(win);
-            if (fade) {
+            if (fade && this._motion()) {
                 this._area.opacity = 0;
                 this._fading = true;
                 this._area.ease({
@@ -158,7 +175,7 @@ export class FocusBorder {
         const win = global.display.focus_window;
         if (win) {
             if (previous && previous !== win && this._area.visible) {
-                if (this._settings.focusBorderSlide) {
+                if (this._settings.focusBorderSlide && this._motion()) {
                     // mudar de foco entre janelas: a borda arrasta-se da posição actual para a nova
                     this._slideFrom = {
                         x: this._area.x, y: this._area.y, width: this._area.width, height: this._area.height,
@@ -170,7 +187,7 @@ export class FocusBorder {
             this._win = win;
             for (const name of ['position-changed', 'size-changed', 'notify::fullscreen',
                 'notify::maximized-horizontally', 'notify::maximized-vertically', 'notify::minimized', 'workspace-changed'])
-                this._winSignals.push(win.connect(name, () => (STATE_SIGNALS.includes(name) ? this._updateLater() : this._update())));
+                this._winSignals.push(win.connect(name, () => (this._updateLater(STATE_SIGNALS.includes(name)))));
             // A janela está a fechar: a borda desaparece já, não fica sozinha.
             this._winSignals.push(win.connect('unmanaging', () => {
                 this._unfollowWindow();
@@ -180,7 +197,7 @@ export class FocusBorder {
             if (actor) {
                 this._actor = actor;
                 for (const prop of MIRROR_PROPS)
-                    this._actorSignals.push(actor.connect(`notify::${prop}`, () => this._update()));
+                    this._actorSignals.push(actor.connect(`notify::${prop}`, () => this._updateLater()));
                 this._actorSignals.push(actor.connect('destroy', () => {
                     this._actor = null;
                     this._actorSignals = [];
@@ -221,24 +238,11 @@ export class FocusBorder {
      * translação e a escala (em torno do pivô) que o actor tem durante uma animação.
      */
     _visualRect(win, actor) {
+        const anchored = this._continuityFrame(win);
+        if (anchored)
+            return anchored;
         const frame = win.get_frame_rect();
-        const sx = actor.scale_x;
-        const sy = actor.scale_y;
-        const tx = actor.translation_x;
-        const ty = actor.translation_y;
-        if (Math.abs(sx - 1) < 0.001 && Math.abs(sy - 1) < 0.001 && Math.abs(tx) < 0.5 && Math.abs(ty) < 0.5)
-            return frame;
-        const [px, py] = actor.get_pivot_point();
-        const pvx = px * actor.width;
-        const pvy = py * actor.height;
-        const lx = frame.x - actor.x;
-        const ly = frame.y - actor.y;
-        return {
-            x: actor.x + tx + pvx + (lx - pvx) * sx,
-            y: actor.y + ty + pvy + (ly - pvy) * sy,
-            width: frame.width * sx,
-            height: frame.height * sy,
-        };
+        return this._settled(actor) ? frame : transformedFrame(frame, actor);
     }
 
     /** A janela já terminou de animar (aparece inteira, sem escala nem deslocamento)? */
@@ -273,15 +277,47 @@ export class FocusBorder {
         return left;
     }
 
-    _updateLater() {
-        this._area.hide(); // só o nosso actor: seguro; o resto espera
+    _updateLater(hide = false) {
+        if (hide)
+            this._area.hide(); // evita um actor solto durante mudanças de estado do Mutter
         if (this._laterId)
             return;
-        this._laterId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        const refresh = () => {
             this._laterId = 0;
+            this._laters = null;
+            this._update();
+            return GLib.SOURCE_REMOVE;
+        };
+        this._laters = Meta.LaterType?.BEFORE_REDRAW !== undefined
+            ? global.compositor?.get_laters?.() : null;
+        this._laterId = this._laters
+            ? this._laters.add(Meta.LaterType.BEFORE_REDRAW, refresh)
+            : GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, refresh);
+    }
+
+    _wobbling(actor) {
+        return WOBBLE_EFFECTS.some(name => {
+            const effect = actor?.get_effect?.(name);
+            return effect && effect.enabled !== false;
+        });
+    }
+
+    _waitForWobble() {
+        if (this._wobbleWaitId)
+            return;
+        // Released windows can keep moving on the mesh without emitting
+        // position/size notifications. Wait for actual removal, not mouse-up.
+        this._wobbleWaitId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FRAME_MS, () => {
+            this._wobbleWaitId = 0;
             this._update();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _stopWobbleWait() {
+        if (this._wobbleWaitId)
+            GLib.Source.remove(this._wobbleWaitId);
+        this._wobbleWaitId = 0;
     }
 
     _update() {
@@ -307,12 +343,18 @@ export class FocusBorder {
                 !Main.overview.visible && [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG].includes(win.get_window_type()) &&
                 !win.minimized && !win.is_fullscreen() && this._onActiveWorkspace(win) &&
                 !win.maximized_horizontally && !win.maximized_vertically;
-            if (!show) {
+            const wobbling = show && this._wobbling(actor);
+            if (!show || wobbling) {
                 this._hideArea();
                 this._stopTimer();
                 this._stopGuard();
+                if (wobbling)
+                    this._waitForWobble();
+                else
+                    this._stopWobbleWait();
                 return;
             }
+            this._stopWobbleWait();
             const w = this._settings.focusBorderWidth;
             // A borda acompanha a janela DURANTE as animações (mesma posição, escala e
             // opacidade do actor): passa à frente / aparece / desvanece com ela.
@@ -322,6 +364,19 @@ export class FocusBorder {
                 width: Math.max(1, Math.round(rect.width + 2 * w)), height: Math.max(1, Math.round(rect.height + 2 * w)),
             };
             const wasVisible = this._area.visible;
+            const slidingAllowed = this._motion() && !this._isAnimating(win);
+            if (!slidingAllowed) {
+                this._slideFrom = null;
+                if (this._sliding) {
+                    this._sliding = false;
+                    for (const prop of ['x', 'y', 'width', 'height'])
+                        this._area.remove_transition(prop);
+                }
+                if (this._fading && !this._motion()) {
+                    this._fading = false;
+                    this._area.remove_transition('opacity');
+                }
+            }
             if (this._slideFrom && wasVisible) {
                 const from = this._slideFrom;
                 this._slideFrom = null;
@@ -331,7 +386,7 @@ export class FocusBorder {
                 this._sliding = true;
                 this._area.ease({
                     ...target,
-                    duration: this._settings.focusBorderSlideDuration,
+                    duration: travelDuration(this._settings.focusBorderSlideDuration ?? 175, from, target),
                     mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
                     // Só quando CHEGA ao fim: se for interrompida (esconder, novo deslize), quem a
                     // interrompeu trata do estado (evita reentrar em _update dentro do remove_all_transitions).
@@ -367,7 +422,7 @@ export class FocusBorder {
 
     _syncTimer() {
         const {c1, c2} = this.colors();
-        const animated = this._settings.focusBorderSpeed > 0 && c1 !== c2;
+        const animated = this._motion() && this._settings.focusBorderSpeed > 0 && c1 !== c2;
         if (!animated) {
             this._stopTimer();
             return;
@@ -431,7 +486,7 @@ export class FocusBorder {
             const colors = this.colors();
             const c1 = parseColor(colors.c1);
             const c2 = parseColor(colors.c2);
-            const phase = phaseAt(GLib.get_monotonic_time() / 1000, this._settings.focusBorderSpeed);
+            const phase = this._motion() ? phaseAt(GLib.get_monotonic_time() / 1000, this._settings.focusBorderSpeed) : 0;
             const pts = this._points;
             const n = pts.length;
 
@@ -457,11 +512,16 @@ export class FocusBorder {
 
     destroy() {
         if (this._laterId) {
-            GLib.Source.remove(this._laterId);
+            if (this._laters)
+                this._laters.remove(this._laterId);
+            else
+                GLib.Source.remove(this._laterId);
             this._laterId = 0;
+            this._laters = null;
         }
         this._stopTimer();
         this._stopGuard();
+        this._stopWobbleWait();
         if (this._settleSource)
             GLib.Source.remove(this._settleSource);
         this._settleSource = 0;

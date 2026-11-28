@@ -1,0 +1,14 @@
+Auto Tiler 1.9.6 integrates the animation engines without enabling or patching
+the standalone extensions. The installed ZIP contains their corresponding source.
+
+Compiz Windows Effect 33, https://github.com/hermes83/compiz-windows-effect
+lib/compiz/wobbly-model.js is upstream's spring model with its original license
+and authorship notice. lib/compiz/wobbly-mesh.js uses the upstream preset and a
+Bézier surface, with Auto Tiler's own bounded lifetime and compositor hooks.
+
+Compiz alike Magic Lamp 25,
+https://github.com/hermes83/compiz-alike-magic-lamp-effect
+lib/desktop-motion.js adapts the default Compiz Magic Lamp bottom/right vertex
+projection to four orientations. Copyright (C) 2020 Mauro Pepe; changes made
+on 2026-11-28. The adapted code may be used and redistributed under GPL-3.0
+or later; see GPL-3.0.txt. The upstream GNOME Shell interception is not used.

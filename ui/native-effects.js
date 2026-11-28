@@ -15,13 +15,14 @@ export class NativeEffects {
         this._solo = new SoloRestore(restoreTarget);
         // Pós-sinal: o Shell já criou as transições. Mantém os seus snapshots,
         // callbacks e cleanup, mas mostra-os menos tempo. Não reinicia o timeline.
-        const fullscreen = new WeakMap();
+        const pending = new WeakMap();
         const shellWm = global.window_manager;
         this._shellWm = shellWm;
         try {
             this._sizeChangedId = shellWm.connect_after('size-changed', (_shellwm, actor) => {
-                const info = fullscreen.get(actor);
-                fullscreen.delete(actor);
+                const effect = pending.get(actor);
+                pending.delete(actor);
+                const info = effect?.info;
                 if (!info || actor.__animationInfo !== info || !settings.animationsEnabled ||
                     (St.ReducedMotion && St.Settings.get().reducedMotion === St.ReducedMotion.REDUCE))
                     return;
@@ -38,7 +39,7 @@ export class NativeEffects {
                     for (const transition of transitions) {
                         const duration = transition.get_duration();
                         if (duration > 80 && transition.get_elapsed_time() === 0)
-                            transition.set_duration(Math.round(duration * 0.72));
+                            transition.set_duration(Math.round(duration * effect.factor));
                     }
                 } catch (e) {
                     console.error('[auto-tiler] duração de ecrã inteiro:', e);
@@ -54,7 +55,7 @@ export class NativeEffects {
             let cold = false;
             try {
                 if (owner._patched)
-                    owner._solo.cancel();
+                    owner._solo.cancel(actor);
                 if (owner._patched && settings.tilingEnabled && actor?.meta_window &&
                     !actor.__animationInfo && typeof shellwm?.completed_size_change === 'function') {
                     const {MAXIMIZE, UNMAXIMIZE, FULLSCREEN, UNFULLSCREEN} = Meta.SizeChange;
@@ -73,10 +74,12 @@ export class NativeEffects {
             }
             if (!skip) {
                 const result = original.call(this, shellwm, actor, rect, change);
-                const kinds = [Meta.SizeChange.FULLSCREEN, Meta.SizeChange.UNFULLSCREEN];
-                if (owner._sizeChangedId && kinds.some(kind => kind !== undefined && kind === change) &&
-                    actor?.__animationInfo?.clone)
-                    fullscreen.set(actor, actor.__animationInfo);
+                const {MAXIMIZE, UNMAXIMIZE, FULLSCREEN, UNFULLSCREEN} = Meta.SizeChange;
+                const matches = (...kinds) => kinds.some(kind => kind !== undefined && kind === change);
+                const factor = matches(FULLSCREEN, UNFULLSCREEN) ? 0.72 :
+                    settings.tilingEnabled && matches(MAXIMIZE, UNMAXIMIZE) ? 0.84 : null;
+                if (owner._sizeChangedId && factor && actor?.__animationInfo?.clone)
+                    pending.set(actor, {info:actor.__animationInfo, factor});
                 return result;
             }
             // This branch owns only the visual hand-off, not the compositor transaction.

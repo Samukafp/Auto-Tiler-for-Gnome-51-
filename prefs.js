@@ -50,7 +50,8 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
             ['Geral', 'preferences-system-symbolic', [
                 this._group('Tiling', 'Como as janelas se organizam', [
                     'Tiling automático', 'Proporção por omissão', 'Lado onde as janelas novas abrem',
-                    'Janelas novas entram em tiling', 'Esticar as vizinhas ao redimensionar (experimental)',
+                    'Janelas novas entram em tiling', 'Pré-visualização ao redimensionar',
+                    'Mostrar tracinho na divisão', 'Efeito gelatinoso ao largar',
                     'Sem animação nativa ao maximizar/desmaximizar (experimental)', 'Trocar janelas ao arrastar']),
                 this._group('Limite por workspace', 'A janela a mais passa para o workspace seguinte', [
                     'Limitar janelas por workspace', 'Máximo de janelas por workspace',
@@ -72,8 +73,9 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                     'Mostrar borda', 'Esconder a borda com o tiling desligado', 'Espessura (px)',
                     'Arredondamento (px)', 'Cores do wallpaper', 'Primeira cor', 'Segunda cor',
                     'Velocidade do gradiente']),
+                this._group('Atividades', null, ['Pré-visualizações nítidas']),
                 this._group('Barra superior', 'Também no ecrã de bloqueio', [
-                    'Barra flutuante', 'Arredondamento da barra flutuante (px)', 'Distância da barra ao topo (px)', 'Espaço abaixo da barra (px)',
+                    'Barra flutuante', 'Ilhas na barra flutuante', 'Arredondamento da barra flutuante (px)', 'Distância da barra ao topo (px)', 'Espaço abaixo da barra (px)',
                     'Números de workspace na barra', 'Estilo dos números de workspace',
                     'Botão de restaurar na barra']),
             ]],
@@ -82,7 +84,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                 this._group('Janelas', 'Respeitam também a definição de animações do GNOME', [
                     'Animações', 'Duração das animações (ms)', 'Desmaximizar sem encolher (experimental)',
                     'Esconder a janela até ter o tamanho certo', 'Fade ao abrir janelas novas',
-                    'Duração do fade ao abrir (ms)']),
+                    'Duração do fade ao abrir (ms)', 'Janelas elásticas ao arrastar', 'Minimizar ao estilo do Mac']),
                 this._group('Borda', 'Ao mudar o foco entre janelas', [
                     'Borda desliza entre janelas', 'Duração do deslize da borda (ms)',
                     'Fade da borda ao mudar de foco', 'Duração do fade da borda (ms)']),
@@ -407,11 +409,25 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         group.add(unmax);
 
         const preview = new Adw.SwitchRow({
-            title: 'Esticar as vizinhas ao redimensionar (experimental)',
-            subtitle: 'Experimental: durante o arrasto as vizinhas só esticam visualmente (perdem nitidez) e o tamanho real aplica-se ao largar. Desligado, acompanham ao vivo',
+            title: 'Pré-visualização ao redimensionar',
+            subtitle: 'Arrasta a divisão entre janelas: esticam visualmente e só mudam de tamanho ao largar. Desligado, redimensionam ao vivo',
         });
         settings.bind('resize-preview', preview, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(preview);
+
+        const grip = new Adw.SwitchRow({
+            title: 'Mostrar tracinho na divisão',
+            subtitle: 'Podes escondê-lo e continuar a arrastar a divisão entre as janelas',
+        });
+        settings.bind('resize-grip', grip, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(grip);
+
+        const jelly = new Adw.SwitchRow({
+            title: 'Efeito gelatinoso ao largar',
+            subtitle: 'Controla só o ressalto ao largar. As janelas continuam a esticar enquanto arrastas',
+        });
+        settings.bind('resize-jelly', jelly, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(jelly);
 
         const noSizeFx = new Adw.SwitchRow({
             title: 'Sem animação nativa de mudança de tamanho',
@@ -493,6 +509,14 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         settings.bind('floating-panel', floating, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(floating);
 
+        const islands = new Adw.SwitchRow({
+            title: 'Ilhas na barra flutuante',
+            subtitle: 'Deixa espaços transparentes entre os grupos da esquerda, do centro e da direita. Quando a barra encosta, volta a ficar inteira.',
+        });
+        settings.bind('floating-panel-islands', islands, 'active', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('floating-panel', islands, 'sensitive', Gio.SettingsBindFlags.GET);
+        group.add(islands);
+
         const floatingRadius = new Adw.SpinRow({
             title: 'Arredondamento da barra flutuante (px)',
             adjustment: new Gtk.Adjustment({lower: 0, upper: 40, step_increment: 2}),
@@ -535,6 +559,19 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         });
         settings.bind('animations-enabled', anim, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(anim);
+
+        for (const [key, title, subtitle] of [
+            ['clear-overview-previews', 'Pré-visualizações nítidas',
+                'Suspende os efeitos de cantos arredondados das janelas em Atividades; mantém o fundo desfocado'],
+            ['wobbly-drag', 'Janelas elásticas ao arrastar',
+                'Usa as molas do Compiz Windows Effect sem alterar o tiling; cede a vez ao efeito Compiz se estiver ligado'],
+            ['genie-minimize', 'Minimizar ao estilo do Mac',
+                'Usa a deformação do Compiz Magic Lamp em direção à dock; cede a vez ao Magic Lamp se estiver ligado'],
+        ]) {
+            const row = new Adw.SwitchRow({title, subtitle});
+            settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
+            group.add(row);
+        }
 
         const fastUnmax = new Adw.SwitchRow({
             title: 'Regresso rápido ao tiling (experimental)',

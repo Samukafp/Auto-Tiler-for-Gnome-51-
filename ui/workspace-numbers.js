@@ -9,6 +9,7 @@ import GObject from 'gi://GObject';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import {motionEnabled} from '../lib/motion.js';
 
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 
@@ -74,8 +75,7 @@ const STYLES = {
 
 export {STYLES as WORKSPACE_STYLE_DEFS}; // para os testes
 
-const ENSURE_MS = 700; // depois de a animação do realce ter acabado
-const SLIDE_MS = 220;
+const SLIDE_MS = 170;
 
 /** Procura o SwipeTracker do gesto de troca de workspace (o nome do campo varia entre versões). */
 function findWorkspaceSwipeTracker() {
@@ -97,6 +97,8 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         this._settings = settings;
         this._locked = false;
         this._built = '';
+        this._visualKey = '';
+        this._sliderIdle = 0;
         this._labels = [];
         this._placed = false;
         this._target = null;
@@ -113,23 +115,40 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         this._stack.add_child(this._box);
         this.add_child(this._stack);
         this._wm = global.workspace_manager;
+        this._observedIndex = this._wm.get_active_workspace_index();
+        this._resumeFromIndex = null;
+        this._resumePending = false;
         this._ids = [
             [this._wm, this._wm.connect('active-workspace-changed', () => {
                 // Com a barra escondida (app em ecrã inteiro) um gesto/atalho pode ter começado sem
                 // acabar: não deixar o realce preso no número antigo.
                 this._gesture = false;
+                const active = this._wm.get_active_workspace_index();
+                if (active !== this._observedIndex &&
+                    (!this._readyToSlide() || this._resumePending))
+                    this._resumeFromIndex = this._observedIndex;
+                this._observedIndex = active;
                 this._rebuild();
-                this._scheduleEnsure();
             })],
-            // Barra escondida → mostrada (sair do ecrã inteiro): reposicionar o realce sem animar.
-            [this, this.connect('notify::mapped', () => {
-                this._snapSlider();
-                this._scheduleEnsure();
-            })],
+            [this, this.connect('notify::mapped', () => this._onMappingChanged())],
+            [this._box, this._box.connect('notify::mapped', () => this._onMappingChanged())],
+            [this._slider, this._slider.connect('notify::mapped', () => this._onMappingChanged())],
             [this._wm, this._wm.connect('notify::n-workspaces', () => this._rebuild())],
-            // A posição dos números só é conhecida depois da alocação (e muda com o negrito).
-            [this._box, this._box.connect('notify::allocation', () => this._syncSlider(true))],
+            [global.display, global.display.connect('in-fullscreen-changed', () => this._queueSlider())],
+            // Reencaixa assim que o Clutter atribui as posições, fora da alocação.
+            [this._box, this._box.connect('notify::allocation', () => this._queueSlider())],
         ];
+        const system = St.Settings.get();
+        if (system.connect) {
+            const signals = ['notify::enable-animations'];
+            if (St.ReducedMotion)
+                signals.push('notify::reduced-motion');
+            for (const signal of signals)
+                this._ids.push([system, system.connect(signal, () => this._queueSlider())]);
+        }
+        if (settings.gsettings?.connect)
+            this._ids.push([settings.gsettings, settings.gsettings.connect('changed::animations-enabled',
+                () => this._queueSlider())]);
         this.connect('scroll-event', (_a, event) => {
             const dir = event.get_scroll_direction();
             if (dir === Clutter.ScrollDirection.UP)
@@ -165,22 +184,29 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         const style = this._style;
         const active = this._wm.get_active_workspace_index();
         const count = this._wm.n_workspaces;
-        const signature = `${name}|${count}|${this._locked}`;
+        const visualKey = `${name}|${this._locked}`;
+        const signature = `${visualKey}|${count}`;
         if (signature !== this._built || this._labels.length !== count) {
             this._built = signature;
+            const keepPosition = this._visualKey === visualKey && count > 0;
+            this._visualKey = visualKey;
             this._box.destroy_all_children();
             this._labels = [];
-            this._placed = false;
             this._target = null;
             this._slider.remove_all_transitions();
-            this._slider.opacity = 0; // só aparece depois de colocado (sem piscar em x = 0)
+            // GNOME cria/remove o workspace vazio ao trocar para um jogo. A
+            // reconstrução só dos números não deve perder a posição visível.
+            if (!keepPosition) {
+                this._placed = false;
+                this._slider.opacity = 0;
+            }
             for (let i = 0; i < count; i++) {
                 const label = new St.Button({
                     reactive: !this._locked, can_focus: !this._locked, track_hover: !this._locked,
                 });
                 label.connect('clicked', () => this._wm.get_workspace_by_index(i)?.activate(global.get_current_time()));
                 // O negrito muda a largura: quando a alocação deste número muda, o realce reencaixa.
-                label.connect('notify::allocation', () => this._syncSlider(true));
+                label.connect('notify::allocation', () => this._queueSlider());
                 this._box.add_child(label);
                 this._labels.push(label);
             }
@@ -193,13 +219,13 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         this._slider.visible = Boolean(style.slider);
         if (style.slider)
             this._slider.style = style.slider;
-        this._syncSlider(true);
+        this._queueSlider();
     }
 
     /** Posição e largura do número `i`, ou null se ainda não foi alocado. */
     _spot(i) {
         const label = this._labels[i];
-        if (!label || !label.has_allocation())
+        if (!label || !label.mapped || !label.has_allocation())
             return null;
         const w = label.get_width();
         return w > 0 ? {x: label.get_x(), w} : null;
@@ -221,11 +247,17 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         return {x: a.x + (b.x - a.x) * t, w: a.w + (b.w - a.w) * t};
     }
 
+    _readyToSlide() {
+        return this.mapped && this._box.mapped && this._slider.mapped;
+    }
+
     _moveSlider(spot, animate, duration = SLIDE_MS) {
         this._target = spot;
         this._slider.remove_all_transitions();
-        this._slider.height = this._box.get_height(); // o realce tem a altura dos números
-        if (animate && this._placed && this._box.mapped !== false) {
+        this._slider.height = this._box.get_height();
+        const motion = motionEnabled(this._settings, St.Settings.get(), St.ReducedMotion?.REDUCE);
+        if (animate && motion && this._placed) {
+            // Começa na posição REAL em que parou, inclusive após fullscreen.
             this._slider.ease({
                 translation_x: spot.x, width: spot.w, duration, mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
             });
@@ -237,53 +269,57 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         this._placed = true;
     }
 
-    /**
-     * Rede de segurança: pouco depois de cada mudança de workspace (e de a barra reaparecer) o realce tem
-     * de estar mesmo no número activo. Compara a posição REAL do realce (não a que pedimos), porque com a
-     * barra escondida (jogo/filme em ecrã inteiro) a animação pode nunca ter corrido.
-     */
-    _scheduleEnsure() {
-        if (this._ensureTimer)
-            GLib.Source.remove(this._ensureTimer);
-        this._ensureTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ENSURE_MS, () => {
-            this._ensureTimer = 0;
-            this._ensureSlider();
+    _onMappingChanged() {
+        if (!this._readyToSlide()) {
+            this._gesture = false;
+            this._resumePending = true;
+            this._slider.remove_all_transitions();
+            // Um pedido que não chegou a ser pintado não conta como destino.
+            this._target = null;
+        }
+        this._queueSlider();
+    }
+
+    _queueSlider() {
+        if (this._sliderIdle || this._numbersDestroying || !this._style.slider)
+            return;
+        this._sliderIdle = GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
+            this._sliderIdle = 0;
+            this._syncSlider();
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _ensureSlider() {
-        if (!this._style.slider || !this._slider)
-            return;
+    _syncSlider() {
+        if (this._gesture || !this._style.slider || !this._readyToSlide())
+            return; // espera pelo mapeamento/alocação, sem escrever no actor escondido
+        const height = this._box.get_height();
         const spot = this._spot(this._wm.get_active_workspace_index());
-        if (!spot)
+        if (!spot || height <= 0)
             return;
-        if (Math.abs(this._slider.translation_x - spot.x) < 0.5 && Math.abs(this._slider.width - spot.w) < 0.5)
-            return;
-        console.log(`[auto-tiler] números: realce corrigido (estava em x=${Math.round(this._slider.translation_x)}, devia estar em x=${Math.round(spot.x)}; gesto=${this._gesture})`);
-        this._gesture = false;
-        this._moveSlider(spot, false);
-    }
-
-    /** Põe o realce já no número activo, sem animação (e descarta animações paradas pela barra escondida). */
-    _snapSlider() {
-        if (!this._style.slider || this._gesture || !this.mapped)
-            return;
-        const spot = this._spot(this._wm.get_active_workspace_index());
-        if (spot)
-            this._moveSlider(spot, false);
-    }
-
-    _syncSlider(animate) {
-        if (!this._style.slider || this._gesture)
-            return;
-        const spot = this._spot(this._wm.get_active_workspace_index());
-        if (!spot)
-            return; // ainda sem alocação: o notify::allocation do contentor volta a chamar
+        if (this._slider.height !== height)
+            this._slider.height = height;
+        if (this._resumePending) {
+            // A barra pode nunca ter mostrado o workspace do jogo. Nesse caso
+            // usa o número que se está a deixar, e não o último número pintado.
+            const previous = this._placed && this._resumeFromIndex !== null
+                ? this._spot(this._resumeFromIndex) : null;
+            this._resumeFromIndex = null;
+            this._resumePending = false;
+            if (previous && (Math.abs(previous.x - spot.x) >= 0.5 || Math.abs(previous.w - spot.w) >= 0.5))
+                this._moveSlider(previous, false);
+        }
+        const near = (a, b) => Math.abs(a - b) < 0.5;
         const t = this._target;
-        if (this._placed && t && Math.abs(t.x - spot.x) < 0.5 && Math.abs(t.w - spot.w) < 0.5)
-            return;
-        this._moveSlider(spot, animate);
+        if (this._placed) {
+            const moving = this._slider.get_transition('translation-x') || this._slider.get_transition('width');
+            const visibleMatches = near(this._slider.translation_x, spot.x) && near(this._slider.width, spot.w);
+            const easingToTarget = moving && t && near(t.x, spot.x) && near(t.w, spot.w);
+            const motion = motionEnabled(this._settings, St.Settings.get(), St.ReducedMotion?.REDUCE);
+            if ((!moving && visibleMatches) || (easingToTarget && motion))
+                return;
+        }
+        this._moveSlider(spot, true);
     }
 
     // --- Gesto de troca de workspace no touchpad: o realce segue o dedo -------------------------
@@ -297,11 +333,11 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
                 return;
             this._trackerIds = [
                 tracker.connect('begin', () => {
-                    this._gesture = Boolean(this._style.slider);
+                    this._gesture = Boolean(this._style.slider) && this._readyToSlide();
                     this._slider.remove_all_transitions();
                 }),
                 tracker.connect('update', (_t, progress) => {
-                    if (!this._gesture)
+                    if (!this._gesture || !this._readyToSlide())
                         return;
                     const spot = this._spotAt(progress);
                     if (spot) {
@@ -312,7 +348,7 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
                     }
                 }),
                 tracker.connect('end', (_t, duration, endProgress) => {
-                    if (!this._gesture)
+                    if (!this._gesture || !this._readyToSlide())
                         return;
                     this._gesture = false;
                     const spot = this._spotAt(endProgress);
@@ -340,9 +376,10 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
     }
 
     destroy() {
-        if (this._ensureTimer)
-            GLib.Source.remove(this._ensureTimer);
-        this._ensureTimer = 0;
+        this._numbersDestroying = true;
+        if (this._sliderIdle)
+            GLib.Source.remove(this._sliderIdle);
+        this._sliderIdle = 0;
         this._disconnectGesture();
         this._slider?.remove_all_transitions();
         for (const [obj, id] of this._ids ?? []) {
@@ -356,6 +393,8 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         super.destroy();
     }
 });
+
+export {NumbersButton as WorkspaceNumbersButton}; // para os testes
 
 export class WorkspaceNumbers {
     constructor(settings) {

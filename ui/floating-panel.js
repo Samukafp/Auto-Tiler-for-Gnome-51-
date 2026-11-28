@@ -13,10 +13,11 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {isOverlay} from '../lib/policy.js';
+import {PanelIslands} from './panel-islands.js';
 
 const MARGIN_SIDE = 10;
-const DOCK_DELAY_MS = 75;
-const MORPH_MAX_MS = 145;
+const DOCK_DELAY_MS = 45;
+const MORPH_MAX_MS = 160;
 const MORPH_PROPERTIES = ['translation-x', 'translation-y', 'scale-x'];
 const TOUCH_TOLERANCE = 2; // px: uma janela com o topo a esta distância da barra "encosta" nela
 
@@ -38,10 +39,12 @@ function openBlurSettings() {
 
 export class FloatingPanel {
     /** @param {{openBlur?: () => object|null}} [options] (os testes injectam as definições do Blur my Shell) */
-    constructor(settings, {openBlur = openBlurSettings, startupBusy = () => false} = {}) {
+    constructor(settings, {openBlur = openBlurSettings, startupBusy = () => false,
+        pendingOpeningUnmaximize = () => false} = {}) {
         this._settings = settings;
         this._openBlur = openBlur;
         this._startupBusy = startupBusy;
+        this._pendingOpeningUnmaximize = pendingOpeningUnmaximize;
         this._panel = Main.panel;
         this._saved = null; // estado original do painel, guardado ao flutuar pela primeira vez
         this._floating = false;
@@ -52,12 +55,17 @@ export class FloatingPanel {
         this._destroyed = false;
         this._initialized = false; // a 1.ª aplicação (ao ligar) não anima
         this._changedIds = ['changed::floating-panel', 'changed::floating-panel-radius', 'changed::tiling-enabled',
-            'changed::floating-panel-top', 'changed::floating-panel-bottom', 'changed::animations-enabled']
+            'changed::floating-panel-top', 'changed::floating-panel-bottom', 'changed::animations-enabled',
+            'changed::floating-panel-islands', 'changed::unmaximize-on-open']
             .map(name => settings.gsettings.connect(name, () => this._updateLater()));
         this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._updateLater());
         this._visibilityId = Main.layoutManager.panelBox?.connect('notify::visible', () => this._updateLater());
         this._systemAnimations = St.Settings.get();
-        this._systemAnimationsId = this._systemAnimations.connect('notify::enable-animations', () => this._updateLater());
+        const watchMotion = ['notify::enable-animations'];
+        if (St.ReducedMotion)
+            watchMotion.push('notify::reduced-motion');
+        this._systemAnimationsIds = watchMotion.map(signal =>
+            this._systemAnimations.connect(signal, () => this._updateLater()));
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._updateLater());
         // Janelas maximizadas/fullscreen: ouve cada janela (as existentes e as novas) e o workspace activo.
         this._watched = new Map();
@@ -110,7 +118,7 @@ export class FloatingPanel {
                 continue;
             if (win.get_workspace?.() !== workspace && !win.is_on_all_workspaces?.())
                 continue;
-            if (isOverlay(win))
+            if (isOverlay(win) && !this._pendingOpeningUnmaximize(win))
                 return true;
             // Com o tiling desligado as janelas vão para onde o utilizador as pôr: se uma encostar à
             // barra (o topo dela a chegar ao fundo da barra flutuante), a barra recolhe. A distância
@@ -151,6 +159,10 @@ export class FloatingPanel {
             child.translation_x = reset || !this._floating ? 0 : -MARGIN_SIDE;
             child.translation_y = reset || !this._floating ? 0 : -this._settings.floatingPanelTop;
         }
+    }
+
+    refresh() {
+        this._updateLater();
     }
 
     _updateLater() {
@@ -203,25 +215,25 @@ export class FloatingPanel {
         const top = this._settings.floatingPanelTop;
         const bottom = this._settings.floatingPanelBottom;
         const radius = this._settings.floatingPanelRadius;
-        const key = `${radius}|${top}|${bottom}`;
+        const key = `${radius}|${top}|${bottom}|${this._settings.floatingPanelIslands}`;
         const newConfig = want && key !== this._floatKey;
         const animate = enabled && this._initialized && was !== want && motion && box?.visible &&
             !fullscreen && monitor?.width > 2 * MARGIN_SIDE;
         if (was !== want || newConfig) {
             const panel = this._panel;
+            const dockStyle = this._saved ? this._saved.style : panel?.get_style?.() ?? null;
             // Guarda o estado visual actual, incluindo uma transição invertida a meio.
             const old = animate && panel ? {
                 x: (was ? MARGIN_SIDE : 0) + panel.translation_x,
                 y: (was ? this._floatTop : 0) + panel.translation_y,
                 width: (monitor.width - (was ? 2 * MARGIN_SIDE : 0)) * panel.scale_x,
+                radius: this._paintedRadius ?? 0,
             } : null;
             this._resetMotion();
-            // A geometria, o CSS e o Blur são actualizados uma vez por mudança. Só a
-            // transformação do painel é animada; não se escreve nas preferências a cada frame.
             if (want) {
                 this._floatKey = key;
                 this._floatTop = top;
-                this._float(radius);
+                this._float(radius, old?.radius ?? radius);
             } else {
                 this._dock();
             }
@@ -235,11 +247,27 @@ export class FloatingPanel {
                 panel.translation_y = old.y - endY;
                 panel.scale_x = old.width / endW;
                 this._morphing = true;
+                // A largura e o raio seguem a mesma transição: não há relógio
+                // separado nem alterações às definições do blur em cada frame.
+                const morph = this._shapeMorph = {
+                    start: old.radius, end: want ? radius : 0,
+                    scale: panel.scale_x, y: panel.translation_y, dockStyle, signal: 0,
+                };
+                const prop = Math.abs(morph.scale - 1) > 1e-6 ? 'scale-x' : 'translation-y';
+                morph.signal = panel.connect?.(`notify::${prop}`, () => this._stepShape(morph)) ?? 0;
+                this._paintShape(old.radius, morph);
                 panel.ease({
                     translation_x: 0, translation_y: 0, scale_x: 1,
                     duration: Math.min(this._settings.animationDuration, MORPH_MAX_MS),
-                    mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-                    onStopped: () => this._finishMotion(),
+                    mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+                    onStopped: finished => {
+                        if (!this._morphing || this._shapeMorph !== morph)
+                            return;
+                        if (finished === false)
+                            this._resetMotion();
+                        else
+                            this._finishMotion();
+                    },
                 });
             }
         } else if (fullscreen || !box?.visible || !motion) {
@@ -253,6 +281,7 @@ export class FloatingPanel {
         if (!panel || !this._morphing)
             return;
         this._morphing = false;
+        this._stopShapeWatch();
         for (const name of MORPH_PROPERTIES)
             panel.remove_transition(name);
         panel.set({translation_x: 0, translation_y: 0, scale_x: 1});
@@ -261,12 +290,48 @@ export class FloatingPanel {
 
     _finishMotion() {
         this._morphing = false;
+        const morph = this._shapeMorph;
+        this._stopShapeWatch();
+        this._shapeMorph = null;
+        if (morph)
+            this._paintShape(morph.end, morph);
         if (this._motionPivot)
             this._panel.set_pivot_point(...this._motionPivot);
         this._motionPivot = null;
+        this._islands?.settled();
     }
 
-    _float(radius) {
+    _stopShapeWatch() {
+        const morph = this._shapeMorph;
+        if (morph?.signal) {
+            this._panel.disconnect(morph.signal);
+            morph.signal = 0;
+        }
+    }
+
+    _stepShape(morph) {
+        if (morph !== this._shapeMorph || !this._morphing)
+            return;
+        const dx = morph.scale - 1;
+        const remaining = Math.abs(dx) > 1e-6 ? (this._panel.scale_x - 1) / dx :
+            Math.abs(morph.y) > 1e-6 ? this._panel.translation_y / morph.y : 0;
+        const t = 1 - Math.max(0, Math.min(1, remaining));
+        this._paintShape(Math.round((morph.start + (morph.end - morph.start) * t) * 2) / 2, morph);
+    }
+
+    _paintShape(radius, morph) {
+        this._paintedRadius = radius;
+        if (this._islands) {
+            this._islands.setRadius(radius);
+        } else if (this._panel) {
+            const base = morph.dockStyle;
+            const style = !this._floating && radius === 0 ? base : `${base ?? ''} border-radius: ${radius}px;`;
+            if (this._panel.get_style() !== style)
+                this._panel.set_style(style);
+        }
+    }
+
+    _float(radius, paintedRadius = radius) {
         const panel = this._panel;
         const box = Main.layoutManager.panelBox;
         if (!panel)
@@ -281,13 +346,23 @@ export class FloatingPanel {
         // As margens do actor são ignoradas pelo painel no GNOME 51 (confirmado no journal); o
         // `padding` do contentor (panelBox) é respeitado pelo St e conta para a área de trabalho.
         box?.set_style(`${this._saved.boxStyle ?? ''} padding: ${this._settings.floatingPanelTop}px ${MARGIN_SIDE}px ${this._settings.floatingPanelBottom}px ${MARGIN_SIDE}px;`);
-        panel.set_style(`${this._saved.style ?? ''} border-radius: ${radius}px;`);
+        const islands = this._settings.floatingPanelIslands && PanelIslands.supported(panel);
+        if (islands) {
+            this._blurRestore();
+            this._islands ??= new PanelIslands(panel, box);
+            this._islands.apply(paintedRadius, this._saved.style);
+        } else {
+            this._destroyIslands();
+            panel.set_style(`${this._saved.style ?? ''} border-radius: ${paintedRadius}px;`);
+        }
         // Os cantos escuros do painel (se existirem) ficariam soltos à volta da barra flutuante.
         for (const corner of [panel._leftCorner, panel._rightCorner])
             corner?.hide();
         this._floating = true;
+        this._paintedRadius = paintedRadius;
         this._alignBlurGroups();
-        this._blurRound(radius);
+        if (!islands)
+            this._blurRound(radius);
         if (this._settings.debugLog)
             this._scheduleProbe(radius);
     }
@@ -360,11 +435,18 @@ export class FloatingPanel {
 
     _dock() {
         this._floating = false;
+        this._paintedRadius = 0;
         this._alignBlurGroups(true);
         this._restore();
     }
 
+    _destroyIslands() {
+        this._islands?.destroy();
+        this._islands = null;
+    }
+
     _restore() {
+        this._destroyIslands();
         const panel = this._panel;
         const saved = this._saved;
         if (!panel || !saved)
@@ -395,7 +477,8 @@ export class FloatingPanel {
         global.display.disconnect(this._fullscreenId);
         if (this._visibilityId)
             Main.layoutManager.panelBox.disconnect(this._visibilityId);
-        this._systemAnimations.disconnect(this._systemAnimationsId);
+        for (const id of this._systemAnimationsIds)
+            this._systemAnimations.disconnect(id);
         global.display.disconnect(this._createdId);
         global.display.disconnect(this._grabEndId);
         global.workspace_manager.disconnect(this._workspaceId);
