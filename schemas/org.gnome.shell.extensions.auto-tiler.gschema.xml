@@ -59,7 +59,7 @@
     <key name="launch-fullscreen-workspace" type="b">
       <default>true</default>
       <summary>Abrir em ecrã inteiro num workspace à parte</summary>
-      <description>Com o tiling ligado, move as janelas que arrancam em ecrã inteiro para um workspace vazio.</description>
+      <description>Com o tiling ligado, mantém as janelas que arrancam em ecrã inteiro no workspace atual se estiver vazio. Se estiver ocupado, abre-as à parte. As novas janelas não se sobrepõem a um ecrã inteiro.</description>
     </key>
 
     <key name="limit-enabled" type="b">
@@ -90,7 +90,7 @@
     <key name="resize-jelly" type="b">
       <default>true</default>
       <summary>Efeito gelatinoso ao largar</summary>
-      <description>Pequeno ressalto ao soltar a divisão. Não altera a pré-visualização durante o arrasto.</description>
+      <description>Ressalto ao soltar a divisão, a borda ou o canto. Não altera o tamanho final escolhido.</description>
     </key>
 
     <key name="swap-on-drag" type="b">
@@ -106,9 +106,36 @@
       <default>false</default>
       <summary>Janelas elásticas ao arrastar</summary>
     </key>
+    <key name="wobbly-size" type="b">
+      <default>true</default>
+      <summary>Efeito elástico ao maximizar e desmaximizar</summary>
+    </key>
+    <key name="wobbly-size-strength" type="i">
+      <range min="20" max="75"/>
+      <default>50</default>
+      <summary>Intensidade do efeito elástico (%)</summary>
+    </key>
+    <key name="wobbly-size-duration" type="i">
+      <range min="230" max="430"/>
+      <default>310</default>
+      <summary>Duração do efeito elástico (ms)</summary>
+    </key>
+    <key name="wobbly-layout" type="b">
+      <default>true</default>
+      <summary>Efeito elástico nos reajustes do tiling</summary>
+    </key>
     <key name="genie-minimize" type="b">
       <default>false</default>
-      <summary>Minimizar ao estilo do Mac</summary>
+      <summary>Efeito da dock ao minimizar e restaurar</summary>
+    </key>
+    <key name="genie-open" type="b">
+      <default>false</default>
+      <summary>Efeito da dock ao abrir aplicações</summary>
+    </key>
+    <key name="genie-minimize-duration" type="i">
+      <default>390</default>
+      <range min="140" max="650"/>
+      <summary>Duração do efeito da dock (ms)</summary>
     </key>
     <key name="animations-enabled" type="b">
       <default>true</default>

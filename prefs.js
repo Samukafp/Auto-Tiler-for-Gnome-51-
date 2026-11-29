@@ -84,7 +84,11 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                 this._group('Janelas', 'Respeitam também a definição de animações do GNOME', [
                     'Animações', 'Duração das animações (ms)', 'Desmaximizar sem encolher (experimental)',
                     'Esconder a janela até ter o tamanho certo', 'Fade ao abrir janelas novas',
-                    'Duração do fade ao abrir (ms)', 'Janelas elásticas ao arrastar', 'Minimizar ao estilo do Mac']),
+                    'Duração do fade ao abrir (ms)', 'Janelas elásticas ao arrastar',
+                    'Efeito elástico ao maximizar e desmaximizar', 'Intensidade do efeito elástico (%)',
+                    'Duração do efeito elástico (ms)', 'Efeito elástico nos reajustes do tiling',
+                    'Efeito da dock ao minimizar e restaurar', 'Efeito da dock ao abrir aplicações',
+                    'Duração do efeito da dock (ms)']),
                 this._group('Borda', 'Ao mudar o foco entre janelas', [
                     'Borda desliza entre janelas', 'Duração do deslize da borda (ms)',
                     'Fade da borda ao mudar de foco', 'Duração do fade da borda (ms)']),
@@ -304,7 +308,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
 
         const fullscreen = new Adw.SwitchRow({
             title: 'Abrir em ecrã inteiro num workspace à parte',
-            subtitle: 'Só janelas que já arrancam em ecrã inteiro. Ativar ecrã inteiro mais tarde não muda o workspace.',
+            subtitle: 'Se o workspace estiver vazio, fica lá. Novas janelas abrem à parte enquanto houver uma app em ecrã inteiro.',
         });
         settings.bind('launch-fullscreen-workspace', fullscreen, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(fullscreen);
@@ -424,7 +428,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
 
         const jelly = new Adw.SwitchRow({
             title: 'Efeito gelatinoso ao largar',
-            subtitle: 'Controla só o ressalto ao largar. As janelas continuam a esticar enquanto arrastas',
+            subtitle: 'Dá um ressalto ao largar a divisão, uma borda ou um canto. Não muda o tamanho escolhido.',
         });
         settings.bind('resize-jelly', jelly, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(jelly);
@@ -565,13 +569,49 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                 'Suspende os efeitos de cantos arredondados das janelas em Atividades; mantém o fundo desfocado'],
             ['wobbly-drag', 'Janelas elásticas ao arrastar',
                 'Usa as molas do Compiz Windows Effect sem alterar o tiling; cede a vez ao efeito Compiz se estiver ligado'],
-            ['genie-minimize', 'Minimizar ao estilo do Mac',
-                'Usa a deformação do Compiz Magic Lamp em direção à dock; cede a vez ao Magic Lamp se estiver ligado'],
+            ['wobbly-layout', 'Efeito elástico nos reajustes do tiling',
+                'Dobra ligeiramente a janela durante o movimento automático da extensão.'],
         ]) {
             const row = new Adw.SwitchRow({title, subtitle});
             settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
             group.add(row);
         }
+        const sizeFx = new Adw.SwitchRow({title:'Efeito elástico ao maximizar e desmaximizar',
+            subtitle:'Também se aplica ao entrar e sair de ecrã inteiro.'});
+        settings.bind('wobbly-size',sizeFx,'active',Gio.SettingsBindFlags.DEFAULT);
+        group.add(sizeFx);
+        for (const [key,title,lower,upper,step] of [
+            ['wobbly-size-strength','Intensidade do efeito elástico (%)',20,75,5],
+            ['wobbly-size-duration','Duração do efeito elástico (ms)',230,430,10],
+        ]) {
+            const row = new Adw.SpinRow({title,
+                adjustment:new Gtk.Adjustment({lower,upper,step_increment:step})});
+            settings.bind(key,row,'value',Gio.SettingsBindFlags.DEFAULT);
+            sizeFx.bind_property('active',row,'sensitive',GObject.BindingFlags.SYNC_CREATE);
+            group.add(row);
+        }
+        const dockFx = new Adw.SwitchRow({
+            title: 'Efeito da dock ao minimizar e restaurar',
+            subtitle: 'Usa o efeito ao estilo do Mac nos dois sentidos. O Magic Lamp tem prioridade se estiver ligado.',
+        });
+        settings.bind('genie-minimize', dockFx, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(dockFx);
+        const dockOpen = new Adw.SwitchRow({
+            title: 'Efeito da dock ao abrir aplicações',
+            subtitle: 'Mostra janelas novas a sair da dock. Não altera a definição de minimizar e restaurar.',
+        });
+        settings.bind('genie-open', dockOpen, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(dockOpen);
+        const dockDuration = new Adw.SpinRow({
+            title: 'Duração do efeito da dock (ms)',
+            adjustment: new Gtk.Adjustment({lower: 140, upper: 650, step_increment: 10}),
+        });
+        settings.bind('genie-minimize-duration', dockDuration, 'value', Gio.SettingsBindFlags.DEFAULT);
+        const syncDuration = () => {dockDuration.sensitive = dockFx.active || dockOpen.active;};
+        dockFx.connect('notify::active', syncDuration);
+        dockOpen.connect('notify::active', syncDuration);
+        syncDuration();
+        group.add(dockDuration);
 
         const fastUnmax = new Adw.SwitchRow({
             title: 'Regresso rápido ao tiling (experimental)',

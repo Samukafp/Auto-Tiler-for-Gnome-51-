@@ -18,7 +18,7 @@ import {motionEnabled, transformedFrame, travelDuration} from '../lib/motion.js'
 const FRAME_MS = 33;
 // Both the built-in effect and the standalone Compiz extension paint a
 // deformable mesh, leaving the compositor's original window rectangle intact.
-const WOBBLE_EFFECTS = ['auto-tiler-drag-wobble', 'wobbly-compiz-effect'];
+const WOBBLE_EFFECTS = ['auto-tiler-drag-wobble', 'wobbly-compiz-effect', 'auto-tiler-layout-spring'];
 // Tempo mínimo desde o 'map' da janela antes de mostrar a borda: cobre a animação de abrir do Shell.
 const MAP_SETTLE_MS = 160;
 const FADE_IN_MS = 165;
@@ -29,9 +29,11 @@ const STATE_SIGNALS = ['notify::fullscreen', 'notify::maximized-horizontally', '
 const MIRROR_PROPS = ['visible', 'opacity', 'scale-x', 'scale-y', 'translation-x', 'translation-y'];
 
 export class FocusBorder {
-    constructor(settings, isAnimating = () => false, continuityFrame = () => null) {
+    constructor(settings, isAnimating = () => false, continuityFrame = () => null,
+        isDesktopWobbling = () => false) {
         this._isAnimating = isAnimating;
         this._continuityFrame = continuityFrame;
+        this._isDesktopWobbling = isDesktopWobbling;
         this._system = St.Settings.get();
         this._settings = settings;
         this._area = new St.DrawingArea({visible: false, reactive: false});
@@ -296,10 +298,30 @@ export class FocusBorder {
     }
 
     _wobbling(actor) {
-        return WOBBLE_EFFECTS.some(name => {
+        return this._isDesktopWobbling?.(actor) || WOBBLE_EFFECTS.some(name => {
             const effect = actor?.get_effect?.(name);
             return effect && effect.enabled !== false;
         });
+    }
+
+    createWobbleOutline(win) {
+        if (!this._canDrawWobble(win))
+            return null;
+        const area = new St.DrawingArea({reactive:false, clip_to_allocation:false});
+        area.connect('repaint', self => this._paint(self));
+        return {area, enabled: () => this._canDrawWobble(win),
+            width: () => this._settings.focusBorderWidth,
+            animated: () => {
+                const {c1,c2} = this.colors();
+                return this._motion() && this._settings.focusBorderSpeed > 0 && c1 !== c2;
+            }};
+    }
+
+    _canDrawWobble(win) {
+        return this._settings.focusBorderEnabled && global.display.focus_window === win &&
+            !(this._settings.focusBorderHideWhenTilingOff && !this._settings.tilingEnabled) &&
+            !Main.overview.visible && !win.minimized && !win.is_fullscreen() &&
+            !win.maximized_horizontally && !win.maximized_vertically && this._onActiveWorkspace(win);
     }
 
     _waitForWobble() {
@@ -343,7 +365,7 @@ export class FocusBorder {
                 !Main.overview.visible && [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG].includes(win.get_window_type()) &&
                 !win.minimized && !win.is_fullscreen() && this._onActiveWorkspace(win) &&
                 !win.maximized_horizontally && !win.maximized_vertically;
-            const wobbling = show && this._wobbling(actor);
+            const wobbling = this._settings.focusBorderEnabled && actor && this._wobbling(actor);
             if (!show || wobbling) {
                 this._hideArea();
                 this._stopTimer();

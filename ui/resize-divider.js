@@ -3,14 +3,16 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {elasticRect} from '../lib/divider.js';
+import {dividerGrip, elasticRect} from '../lib/divider.js';
 
 const WAIT_MS = 230;
 const COVER_MIN_MS = 88;
 const COVER_FADE_MS = 100;
 const CAPTURE_MAX_PIXELS = 2400000; // aggregate GPU budget, including resource scale
+const NATIVE_RELEASE_MS = 32; // let Mutter and the tiler commit the final window geometry
 const IDENTITY = {translation_x:0, translation_y:0, scale_x:1, scale_y:1};
 const TRANSITIONS = ['scale-x', 'scale-y', 'translation-x', 'translation-y'];
+const copyRect = ({x,y,width,height}) => ({x,y,width,height});
 
 export class DividerVisual {
     constructor(animationsAllowed, reflowAllowed = () => false) {
@@ -67,7 +69,7 @@ export class DividerVisual {
         }
     }
 
-    release(moves, axis) {
+    release(moves, axis, {cover = true} = {}) {
         if (!moves.length) {
             this.reset();
             return;
@@ -80,7 +82,7 @@ export class DividerVisual {
             if (entry)
                 Object.assign(entry, move, {axis});
         }
-        if (this._reflowAllowed())
+        if (cover && this._reflowAllowed())
             this._coverReflows(moves);
         const deadline = GLib.get_monotonic_time() + WAIT_MS * 1000;
         this._tickId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
@@ -212,7 +214,9 @@ export class DividerVisual {
     _bounce(win, entry) {
         const stretchedRect = elasticRect(entry.from, entry.to, entry.axis);
         const stretch = this._transform(win, entry, stretchedRect);
-        if (!stretch) {
+        const recoilRect = elasticRect(entry.from, entry.to, entry.axis, -0.29);
+        const recoil = this._transform(win, entry, recoilRect);
+        if (!stretch || !recoil) {
             this._fadeCover(win, entry);
             return;
         }
@@ -231,27 +235,28 @@ export class DividerVisual {
         }
         // If there's a cover, it follows the same edge while revealing the
         // updated app underneath. The real window always stays opaque.
-        entry.cover?.ease({opacity:215, translation_x:stretchedRect.x-entry.to.x,
-            translation_y:stretchedRect.y-entry.to.y, scale_x:stretchedRect.width/entry.to.width,
-            scale_y:stretchedRect.height/entry.to.height, duration:45, mode:Clutter.AnimationMode.EASE_OUT_QUAD});
-        entry.actor.ease({...stretch, duration:45, mode:Clutter.AnimationMode.EASE_OUT_QUAD,
-            onStopped: finished => {
-                if (this._entries.get(win) !== entry)
-                    return;
-                if (!finished) {
+        const phases = [[stretch,stretchedRect,50,220], [recoil,recoilRect,82,115],
+            [IDENTITY,entry.to,105,0]];
+        const next = index => {
+            if (this._entries.get(win) !== entry)
+                return;
+            if (index === phases.length) {
+                this._clear(win);
+                return;
+            }
+            const [transform,rect,duration,opacity] = phases[index];
+            const mode = Clutter.AnimationMode.EASE_IN_OUT_QUAD;
+            entry.cover?.ease({opacity, translation_x:rect.x-entry.to.x,
+                translation_y:rect.y-entry.to.y, scale_x:rect.width/entry.to.width,
+                scale_y:rect.height/entry.to.height, duration, mode});
+            entry.actor.ease({...transform,duration,mode,onStopped: finished => {
+                if (finished)
+                    next(index+1);
+                else if (this._entries.get(win) === entry)
                     this._clear(win);
-                    return;
-                }
-                // Keep the seam on both layers at the same position until the
-                // cover is fully gone: different durations produce a double edge.
-                entry.cover?.ease({...IDENTITY, opacity:0, duration:110, mode:Clutter.AnimationMode.EASE_OUT_CUBIC});
-                entry.actor.ease({...IDENTITY,
-                    duration:110, mode:Clutter.AnimationMode.EASE_OUT_CUBIC,
-                    onStopped: () => {
-                        if (this._entries.get(win) === entry)
-                            this._clear(win);
-                    }});
             }});
+        };
+        next(0);
     }
 
     _clear(win, actorGone = false) {
@@ -296,10 +301,14 @@ export class DividerVisual {
 
 export class ResizeDivider {
     constructor(manager, animationsAllowed, debug = () => false,
-        {showGrip = () => true, settings = null, reflowAllowed = () => false} = {}) {
+        {showGrip = () => true, settings = null, reflowAllowed = () => false,
+            resizeSides = () => '', gripInsets = () => [0,0]} = {}) {
         this._manager = manager;
         this._debug = debug;
         this._showGrip = showGrip;
+        this._jellyAllowed = animationsAllowed;
+        this._resizeSides = resizeSides;
+        this._gripInsets = gripInsets;
         this.visual = new DividerVisual(animationsAllowed, reflowAllowed);
         this._handles = new Map();
         this._idle = 0;
@@ -309,22 +318,28 @@ export class ResizeDivider {
             [Main.overview, Main.overview.connect('hidden', () => this.refresh())],
             [global.display, global.display.connect('in-fullscreen-changed', () => {this.interrupt(); this.refresh();})],
             [Main.layoutManager, Main.layoutManager.connect('monitors-changed', () => {this.interrupt(); this.refresh();})],
-            [global.display, global.display.connect('grab-op-begin', () => {
+            [global.display, global.display.connect('grab-op-begin', (_display,win,op,sprite) => {
                 this.interrupt();
+                if (this._resizeSides(op))
+                    this._quietResizeCursor(sprite);
+                this._beginNativeResize(win,op);
                 for (const entry of this._handles.values()) {
                     entry.hovered = false;
                     entry.mark.hide();
                 }
                 this.refresh();
             })],
-            [global.display, global.display.connect('grab-op-end', () => this.refresh())],
+            [global.display, global.display.connect('grab-op-end', (_display,win) => {
+                this._restoreResizeCursor();
+                this._endNativeResize(win);
+                this.refresh();
+            })],
             [global.display, global.display.connect('restacked', () => this.refresh())],
+            [global.display, global.display.connect('notify::focus-window', () => this._syncGrips())],
         ];
         if (settings) {
-            this._signals.push([settings, settings.connect('changed::resize-grip', () => {
-                for (const entry of this._handles.values())
-                    this._syncGrip(entry);
-            })]);
+            for (const key of ['resize-grip','focus-border-enabled','focus-border-width'])
+                this._signals.push([settings, settings.connect(`changed::${key}`, () => this._syncGrips())]);
             this._signals.push([settings, settings.connect('changed::resize-jelly', () => {
                 if (!animationsAllowed())
                     this.visual.stopJelly();
@@ -333,11 +348,102 @@ export class ResizeDivider {
         this.refresh();
     }
 
+    _quietResizeCursor(sprite) {
+        // GNOME 51 sets the resize shape on the grab actor. Don't change
+        // the cursor theme or the cursor of the whole desktop.
+        try {
+            const actor = global.stage.get_grab_actor?.();
+            const normal = Clutter.CursorType?.DEFAULT;
+            const old = actor?.get_cursor_type?.();
+            if (normal === undefined || old === undefined || old === normal || !actor.set_cursor_type)
+                return;
+            this._resizeCursor = {actor,old,normal,sprite};
+            actor.set_cursor_type(normal);
+            sprite?.invalidate_cursor?.();
+        } catch {
+            // Optional on builds without the new Clutter cursor API.
+        }
+    }
+
+    _restoreResizeCursor() {
+        const state = this._resizeCursor;
+        this._resizeCursor = null;
+        if (!state)
+            return;
+        try {
+            const {actor,old,normal,sprite} = state;
+            if (actor.get_cursor_type() === normal) {
+                // After dismissal, don't put a temporary resize shape back
+                // on a persistent actor such as the stage.
+                const active = global.stage.get_grab_actor?.() === actor;
+                actor.set_cursor_type(active ? old : Clutter.CursorType.INHERIT ?? normal);
+                sprite?.invalidate_cursor?.();
+            }
+        } catch {
+            // The grab actor can already have been disposed.
+        }
+    }
+
+    _beginNativeResize(win, op) {
+        const sides = this._resizeSides(op);
+        if (!win || !sides || !this._jellyAllowed() || Main.overview.visible)
+            return;
+        try {
+            const from = win.get_frame_rect();
+            const axes = [];
+            if (/[ew]/.test(sides))
+                axes.push('x');
+            if (/[ns]/.test(sides))
+                axes.push('y');
+            if (axes.length && from.width > 1 && from.height > 1)
+                this._nativeResize = {win,from:copyRect(from),axes};
+        } catch {
+            // Window can disappear as the grab is being announced.
+        }
+    }
+
+    _endNativeResize(win) {
+        const resize = this._nativeResize;
+        this._nativeResize = null;
+        if (!resize || (win && resize.win !== win) || !this._jellyAllowed())
+            return;
+        this._nativeReleaseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,NATIVE_RELEASE_MS,() => {
+            this._nativeReleaseId = 0;
+            try {
+                const {win:widget,from,axes} = resize;
+                if (!this._jellyAllowed() || widget.minimized || widget.is_fullscreen() ||
+                    widget.maximized_horizontally || widget.maximized_vertically)
+                    return GLib.SOURCE_REMOVE;
+                const to = widget.get_frame_rect();
+                const changed = axes.some(axis => Math.abs(to[axis === 'x' ? 'width' : 'height'] -
+                    from[axis === 'x' ? 'width' : 'height']) >= 5);
+                if (changed && to.width > 1 && to.height > 1)
+                    this.visual.release([{win:widget,from,to:copyRect(to)}],axes,{cover:false});
+            } catch {
+                // A closed window has nothing to settle.
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     _syncGrip(entry) {
-        if (this._showGrip() && (entry.hovered || this._grab?.entry === entry))
-            entry.mark.show();
-        else
+        if (!this._showGrip() || (!entry.hovered && this._grab?.entry !== entry)) {
             entry.mark.hide();
+            return;
+        }
+        const box = dividerGrip(entry.edge, ...this._gripInsets(entry.edge));
+        if (!box) {
+            entry.mark.hide();
+            return;
+        }
+        entry.mark.set_position(box.x,box.y);
+        entry.mark.set_size(box.width,box.height);
+        entry.mark.show();
+    }
+
+    _syncGrips() {
+        for (const entry of this._handles.values())
+            this._syncGrip(entry);
     }
 
     refresh() {
@@ -375,6 +481,8 @@ export class ResizeDivider {
             if (!entry) {
                 const actor = new St.Widget({reactive:true, can_focus:true, track_hover:true,
                     accessible_name:'Redimensionar divisão de janelas'});
+                if (Clutter.CursorType?.DEFAULT !== undefined)
+                    actor.set_cursor_type?.(Clutter.CursorType.DEFAULT);
                 entry = {actor, edge, rectKey:null};
                 this._handles.set(edge.key, entry);
                 // Just a precise hit strip, not a permanent overlay or strut.
@@ -422,13 +530,9 @@ export class ResizeDivider {
             if (key !== entry.rectKey) {
                 entry.actor.set_position(r.x,r.y);
                 entry.actor.set_size(r.width,r.height);
-                const vertical = edge.axis === 'x';
-                const markW = Math.min(r.width, vertical ? 4 : 38);
-                const markH = Math.min(r.height, vertical ? 38 : 4);
-                entry.mark.set_size(markW,markH);
-                entry.mark.set_position(Math.round((r.width-markW)/2),Math.round((r.height-markH)/2));
                 entry.rectKey = key;
             }
+            this._syncGrip(entry);
         }
     }
 
@@ -584,6 +688,11 @@ export class ResizeDivider {
     }
 
     interrupt() {
+        this._restoreResizeCursor();
+        this._nativeResize = null;
+        if (this._nativeReleaseId)
+            GLib.Source.remove(this._nativeReleaseId);
+        this._nativeReleaseId = 0;
         if (this._grab)
             this._finish(false);
         this.visual.reset();

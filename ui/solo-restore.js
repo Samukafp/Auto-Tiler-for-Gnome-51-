@@ -11,14 +11,14 @@ const REVEAL_MS = 60;
 const MAX_BUFFER_BORDER = 64; // CSD pode ganhar/perder margens invisíveis ao restaurar.
 const EPSILON = 3;
 const HOLD_OPACITY = 1;
-
 export class SoloRestore {
     constructor(target) {
         this._target = target;
         this._entry = null;
     }
 
-    begin(actor, oldRect) {
+    begin(actor, oldRect, {followFrame = false, duration = MOTION_MS,
+        earliestMs = 0} = {}) {
         this.cancel();
         const win = actor?.meta_window;
         const parent = actor?.get_parent?.();
@@ -35,9 +35,10 @@ export class SoloRestore {
             const {x, y, width, height} = oldRect;
             snapshot = new St.Widget({content, reactive: false, x, y, width, height});
             snapshot.set_pivot_point(0, 0);
+            const now = GLib.get_monotonic_time();
             const entry = {actor, win, snapshot, width, height, x, y, parent,
-                source: 0, signals: [], dimmed: false, started: false,
-                deadline: GLib.get_monotonic_time() + WAIT_MS * 1000};
+                source: 0, signals: [], dimmed: false, started: false, followFrame, duration,
+                earliest: now + earliestMs * 1000, deadline: now + WAIT_MS * 1000};
             this._entry = entry;
             parent.insert_child_above(snapshot, actor);
             entry.signals.push([actor, actor.connect('destroy', () => this._finish(entry, true))]);
@@ -71,10 +72,14 @@ export class SoloRestore {
                 this._finish(entry);
                 return GLib.SOURCE_REMOVE;
             }
-            const target = this._target(win);
             const frame = win.get_frame_rect();
             const buffer = win.get_buffer_rect();
             const close = (a, b) => Math.abs(a - b) <= EPSILON;
+            const unchanged = close(frame.x, entry.x) && close(frame.y, entry.y) &&
+                close(frame.width, entry.width) && close(frame.height, entry.height);
+            if (entry.followFrame && unchanged)
+                return GLib.SOURCE_CONTINUE;
+            const target = entry.followFrame ? frame : this._target(win);
             // On Wayland the requested frame can update before the client buffer.
             // Wait for both, and don't animate from an obsolete intermediate frame.
             const ready = target && close(frame.x, target.x) && close(frame.y, target.y) &&
@@ -87,25 +92,24 @@ export class SoloRestore {
                 buffer.x, buffer.y, buffer.width, buffer.height].join(',') : null;
             const stable = key && key === entry.readyKey;
             entry.readyKey = key;
-            if (!stable)
+            if (!stable || GLib.get_monotonic_time() < entry.earliest)
                 return GLib.SOURCE_CONTINUE;
 
             entry.source = 0;
-            if (close(frame.x, entry.x) && close(frame.y, entry.y) &&
-                close(frame.width, entry.width) && close(frame.height, entry.height)) {
+            if (unchanged) {
                 this._finish(entry);
                 return GLib.SOURCE_REMOVE;
             }
             entry.started = true;
             // Independent watchdog in case another extension interrupts the transition.
-            entry.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MOTION_MS + REVEAL_MS + 90, () => {
+            entry.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, entry.duration + REVEAL_MS + 90, () => {
                 entry.source = 0;
                 this._finish(entry);
                 return GLib.SOURCE_REMOVE;
             });
             snapshot.ease({x: frame.x, y: frame.y, scale_x: frame.width / entry.width,
-                scale_y: frame.height / entry.height, duration: MOTION_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                scale_y: frame.height / entry.height, duration: entry.duration,
+                mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
                 onStopped: finished => finished ? this._reveal(entry, frame) : this._finish(entry)});
         } catch (e) {
             console.error('[auto-tiler] animação ao restaurar:', e);

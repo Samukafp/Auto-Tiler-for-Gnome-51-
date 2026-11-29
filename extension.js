@@ -27,6 +27,12 @@ import {SendBackButton} from './ui/send-back-button.js';
 import {WorkspaceNumbers} from './ui/workspace-numbers.js';
 import {WindowAnimator} from './ui/window-animator.js';
 
+function resizeSides(op) {
+    const name = ['N','NE','E','SE','S','SW','W','NW'].find(n =>
+        Meta.GrabOp[`RESIZING_${n}`] !== undefined && Meta.GrabOp[`RESIZING_${n}`] === op);
+    return name?.toLowerCase() ?? '';
+}
+
 export default class AutoTilerExtension extends Extension {
     enable() {
         this._startupGuard ??= new StartupGuard(
@@ -61,7 +67,8 @@ export default class AutoTilerExtension extends Extension {
 
     _startFull() {
         this._full = true;
-        this._animator = new WindowAnimator();
+        this._animator = new WindowAnimator(() =>
+            this._settings.animationsEnabled && this._settings.wobblyLayout);
         this._dropHint = null;
         this._resizeDivider = null;
         this._manager = new WindowManager(this._createHost(), this._settings);
@@ -112,23 +119,34 @@ export default class AutoTilerExtension extends Extension {
             }),
             () => new OverviewClarity(this._settings.gsettings, Main.overview, global.window_manager,
                 () => global.get_window_actors()),
-            () => new DesktopEffects(this._settings.gsettings, () => !this._startupGuard.active(),
-                win => this._animator.cancel(win)),
+            () => (this._desktopEffects = new DesktopEffects(this._settings.gsettings,
+                win => this._animator.cancel(win), win => this._focusBorder?.createWobbleOutline(win),
+                win => this._dockIconsFor(win))),
             () => new NativeEffects(this._settings, win => this._manager?.restoreSolo(win) ?? false,
                 win => this._manager?.soloRestoreTarget(win) ?? null,
-                () => this._startupGuard.active()),
+                () => this._startupGuard.active(),
+                (actor,rect,restoring,enteringFullscreen,leavingFullscreen) =>
+                    this._desktopEffects?.requestSizeWobble(actor,rect,restoring,
+                        enteringFullscreen,leavingFullscreen) ?? false,
+                win => this._manager?.claimDockAutoUnmaximize(win) ?? false),
             () => (this._resizeDivider = new ResizeDivider(this._manager,
                 () => this._settings.resizeJelly && this._settings.animationsEnabled &&
-                    !this._startupGuard.active() && this._animator.allowed(),
+                    !Main.layoutManager._startingUp && this._animator.allowed(),
                 () => this._settings.debugLog, {
-                    showGrip: () => this._settings.resizeGrip, settings: this._settings.gsettings,
+                    showGrip: () => this._settings.resizeGrip, settings: this._settings.gsettings, resizeSides,
+                    gripInsets: edge => {
+                        const focus = global.display.focus_window?.get_id();
+                        const width = this._settings.focusBorderEnabled ? this._settings.focusBorderWidth : 0;
+                        return [edge.id === focus ? width : 0, edge.other === focus ? width : 0];
+                    },
                     reflowAllowed: () => this._settings.animationsEnabled &&
                         !this._startupGuard.active() && this._animator.allowed(),
                 })),
-            () => new FocusBorder(this._settings, win =>
+            () => (this._focusBorder = new FocusBorder(this._settings, win =>
                 Boolean(this._resizeDivider?.visual.has(win) || this._animator?.isRunning(win) ||
                     this._animator?.continuityFrame(win)),
-                win => this._animator?.continuityFrame(win)),
+                win => this._animator?.continuityFrame(win),
+                actor => this._desktopEffects?.wobbling(actor) ?? false)),
             () => {
                 const border = this._ui.find(piece => piece instanceof FocusBorder);
                 this._dropHint = new DropHint(this._settings, () => border?.colors() ??
@@ -205,6 +223,8 @@ export default class AutoTilerExtension extends Extension {
             }
         }
         this._ui = null;
+        this._desktopEffects = null;
+        this._focusBorder = null;
         this._dropHint = null;
         this._resizeDivider = null;
 
@@ -270,6 +290,38 @@ export default class AutoTilerExtension extends Extension {
         return actors;
     }
 
+    _dockIconsFor(win) {
+        const matches = [];
+        try {
+            const app = Shell.WindowTracker.get_default().get_window_app(win);
+            if (!app)
+                return matches;
+            const id = app.get_id();
+            for (const dash of new Set(this._dockActors())) {
+                for (const item of dash._box?.get_children?.() ?? []) {
+                    const button = item.child?._delegate ?? item.child;
+                    if (item.animatingOut || !button?.app ||
+                        (button.app !== app && (!id || button.app.get_id() !== id)))
+                        continue;
+                    const icon = button.icon?.icon ?? button;
+                    if (!icon.get_stage?.() || !icon.has_allocation?.())
+                        continue;
+                    const [x,y] = icon.get_transformed_position();
+                    const [width,height] = icon.get_transformed_size();
+                    if ([x,y,width,height].every(Number.isFinite) && width > 1 && height > 1) {
+                        const monitorIndex = dash._monitorIndex;
+                        matches.push({x,y,width,height,
+                            horizontal: typeof dash._isHorizontal === 'boolean' ? dash._isHorizontal : undefined,
+                            monitorIndex: Number.isInteger(monitorIndex) && monitorIndex >= 0 ? monitorIndex : undefined});
+                    }
+                }
+            }
+        } catch {
+            // A different dock or an icon being removed can still provide native geometry.
+        }
+        return matches;
+    }
+
     _createHost() {
         const animator = this._animator;
         let windowGrabActive = false;
@@ -303,17 +355,16 @@ export default class AutoTilerExtension extends Extension {
                     manager.append_new_workspace(false, global.get_current_time());
                 win.change_workspace_by_index(index, false);
             },
-            isolateFullscreenLaunch: (win, source, follow) => {
+            canRouteLaunch: win => {
                 const monitor = win.get_monitor();
-                if (monitor < 0 || (Meta.prefs_get_workspaces_only_on_primary() &&
-                    monitor !== Main.layoutManager.primaryIndex))
-                    return false; // não teletransportar a app para outro monitor
-                return moveToLaunchWorkspace({
-                    manager: global.workspace_manager, win, source, follow,
-                    dynamic: Meta.prefs_get_dynamic_workspaces(),
-                    timestamp: global.get_current_time(),
-                });
+                return monitor >= 0 && (!Meta.prefs_get_workspaces_only_on_primary() ||
+                    monitor === Main.layoutManager.primaryIndex); // não teletransportar entre monitores
             },
+            isolateFullscreenLaunch: (win, source, follow) => moveToLaunchWorkspace({
+                manager: global.workspace_manager, win, source, follow,
+                dynamic: Meta.prefs_get_dynamic_workspaces(),
+                timestamp: global.get_current_time(),
+            }),
             activateWorkspace: workspace => workspace.activate(global.get_current_time()),
             inFullscreen: () => Main.layoutManager.monitors.some(m => m.inFullscreen),
             showDropHint: rect => this._dropHint?.show(rect),
@@ -361,11 +412,7 @@ export default class AutoTilerExtension extends Extension {
             },
             isMoveGrab: op => Meta.GrabOp.MOVING !== undefined && Meta.GrabOp.MOVING === op,
             // Arestas pegadas num redimensionamento ('n','se',...), ou '' se não for reconhecido.
-            resizeSides: op => {
-                const name = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'].find(n => Meta.GrabOp[`RESIZING_${n}`] !== undefined &&
-                    Meta.GrabOp[`RESIZING_${n}`] === op);
-                return name ? name.toLowerCase() : '';
-            },
+            resizeSides,
             endGrab: () => {
                 try {
                     this._keyboard ??= global.stage.context.get_backend().get_default_seat()
@@ -383,15 +430,21 @@ export default class AutoTilerExtension extends Extension {
             },
             startupBusy: () => this._startupGuard.active(),
             animationsAllowed: () => !this._startupGuard.active() && animator.allowed(),
-            animateWindow: (win, from, to, ms, fade, soft, wait, visible) =>
-                animator.animate(win, from, to, ms, fade, soft, wait, visible),
+            wantsDockOpen: (win,allowMaximized) => this._desktopEffects?.wantsDockOpen(win,allowMaximized) ?? false,
+            dockOpenBusy: (win,target) => this._desktopEffects?.dockOpenBusy(win,target) ?? false,
+            openFromDock: win => this._desktopEffects?.openFromDock(win) ?? false,
+            animateWindow: (win, from, to, ms, fade, soft, wait, visible) => {
+                if (!this._desktopEffects?.owns(win.get_compositor_private()))
+                    animator.animate(win, from, to, ms, fade, soft, wait, visible);
+            },
             captureWindowInsets: win => animator.captureInsets(win),
             captureWindowMotion: (win, frame) => animator.captureMotion(win, frame),
             visualFrame: win => animator.visualFrame(win),
-            activate: win => win.activate(global.get_current_time()),
+            eventTime: () => global.get_current_time(),
+            activate: (win, time = global.get_current_time()) => win.activate(time),
             setOpacity: (win, value) => {
                 const actor = win.get_compositor_private();
-                if (actor)
+                if (actor && !this._desktopEffects?.owns(actor))
                     actor.opacity = value;
             },
             // Tira as transições do Shell (animação de abertura própria) para pôr a nossa no lugar.
@@ -514,7 +567,9 @@ export default class AutoTilerExtension extends Extension {
             // Rede de segurança: janela invisível (opacidade 0) sem nenhuma animação nossa a tratar dela.
             revealStuck: win => {
                 const actor = win.get_compositor_private();
-                if (!actor || animator.isBusy(win) || actor.opacity > 1 || !actor.visible)
+                if (!actor || this._desktopEffects?.owns(actor) || this._desktopEffects?.wobbling(actor) ||
+                    animator.isBusy(win) ||
+                    actor.opacity > 1 || !actor.visible)
                     return false;
                 actor.remove_all_transitions();
                 actor.opacity = 255;

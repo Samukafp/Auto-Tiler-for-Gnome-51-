@@ -6,10 +6,13 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import St from 'gi://St';
 import {motionEnabled, transformedFrame} from '../lib/motion.js';
+import {redrawDuringScreencast} from './recording-redraw.js';
 
 const WAIT_OPEN_MS = 500; // aberturas: apps lentas (Nautilus) demoram a assumir o tamanho do tiling
+const WAIT_BROUGHT_MS = 96; // escolher uma janela já aberta não espera o timeout de uma app nova
 const SETTLE_MS = 64; // poucos frames estáveis, sem uma pausa visível na abertura
 // aberturas: terminais e outras apps ajustam-se a uma grelha (não chegam ao pixel exacto do slot)
 const OPEN_TOLERANCE_PX = 24;
@@ -18,10 +21,32 @@ const FADE_OUT_WAIT_MS = 48;
 const WAIT_RESIZE_MS = 250; // mudança de tamanho: espera que a app redesenhe (apps GTK4/Firefox demoram)
 
 const OWNED_TRANSFORMS = ['translation-x', 'translation-y', 'scale-x', 'scale-y'];
+const LAYOUT_MESH = 'auto-tiler-layout-spring';
+const LayoutMesh = GObject.registerClass(class AutoTilerLayoutMesh extends Clutter.DeformEffect {
+    _init(dx,dy) {
+        super._init();
+        this.dx = dx;
+        this.dy = dy;
+        this.phase = 0;
+        this.set_n_tiles(12,12);
+    }
+
+    vfunc_modify_paint_volume() { return false; }
+
+    vfunc_deform_vertex(w,h,v) {
+        if (w <= 0 || h <= 0 || this.phase <= 0 || this.phase >= 1)
+            return;
+        const x = v.x/w, y = v.y/h, p = this.phase;
+        const wave = Math.sin(2*Math.PI*p) * (1-p) ** 1.4;
+        v.x += this.dx * (0.2 + 0.8*Math.sin(Math.PI*y)) * (2*x-1) * wave;
+        v.y += this.dy * (0.2 + 0.8*Math.sin(Math.PI*x)) * (2*y-1) * wave;
+    }
+});
 
 export class WindowAnimator {
-    constructor() {
+    constructor(layoutWobble = () => false) {
         this._running = new Map(); // Meta.Window -> {actor, destroyId}
+        this._layoutWobble = layoutWobble;
     }
 
     /** Respeita a definição de animações do GNOME. */
@@ -75,6 +100,7 @@ export class WindowAnimator {
             const opacityNow = actor.opacity;
             this._running.delete(win);
             actor.disconnect(previous.destroyId);
+            this._stopLayoutSpring(previous);
             this._stopOwned(previous);
             actor.set_pivot_point(...previous.pivot);
             // O fade da animação anterior NÃO se corta: continua a partir da opacidade que tem
@@ -86,7 +112,10 @@ export class WindowAnimator {
         }
 
         const tol = fade === 0 ? OPEN_TOLERANCE_PX : 2;
-        if (wait && (fade === 0 || !this._ready(win, actor, to, tol))) {
+        const fadeInPlace = fade === 0 &&
+            from.x === to.x && from.y === to.y && from.width === to.width && from.height === to.height;
+        const brought = fade === 0 && !fadeInPlace;
+        if (wait && (fadeInPlace || !this._ready(win, actor, to, tol))) {
             const entry = {actor, fade, to: {...to}, pending: true, ids: [], timeoutId: 0};
             entry.destroyId = actor.connect('destroy', () => {
                 this._abortPending(entry);
@@ -109,13 +138,14 @@ export class WindowAnimator {
                     return;
                 this._abortPending(entry);
                 this._running.delete(win);
-                if (fade === 0)
-                    from = {...entry.to}; // abertura: só fade, sem movimento
-                else if (fade === 'out' && !this._ready(win, actor, entry.to, tol))
-                    from = {...entry.to}; // envio para trás: não esticar um buffer antigo
-                this._begin(win, actor, from, entry.to, ms, fade, soft);
+                let destination = entry.to;
+                if (fadeInPlace)
+                    from = {...destination};
+                else if ((brought || fade === 'out') && !this._ready(win, actor, destination, tol))
+                    destination = this._liveFrame(win, actor) ?? destination;
+                this._begin(win, actor, from, destination, ms, fade, soft);
             };
-            const open = fade === 0;
+            const open = fadeInPlace;
             const settle = () => {
                 if (this._running.get(win) !== entry)
                     return;
@@ -145,7 +175,9 @@ export class WindowAnimator {
                     return GLib.SOURCE_REMOVE;
                 });
             }
-            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, fade === 0 ? WAIT_OPEN_MS : fade === 'out' ? FADE_OUT_WAIT_MS : (soft ? WAIT_MS : WAIT_RESIZE_MS), () => {
+            const delay = open ? WAIT_OPEN_MS : brought ? WAIT_BROUGHT_MS :
+                fade === 'out' ? FADE_OUT_WAIT_MS : (soft ? WAIT_MS : WAIT_RESIZE_MS);
+            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
                 entry.timeoutId = 0;
                 if (fade === 0 || fade === 'out' || this._ready(win, actor, entry.to, tol))
                     go();
@@ -156,6 +188,21 @@ export class WindowAnimator {
             return;
         }
         this._begin(win, actor, from, to, ms, fade, soft);
+    }
+
+    _liveFrame(win, actor) {
+        try {
+            const frame = win.get_frame_rect();
+            const buffer = win.get_buffer_rect();
+            const x = actor.x + frame.x - buffer.x, y = actor.y + frame.y - buffer.y;
+            const width = actor.width + frame.width - buffer.width;
+            const height = actor.height + frame.height - buffer.height;
+            if ([x,y,width,height].every(Number.isFinite) && width > 1 && height > 1)
+                return {x,y,width,height};
+        } catch {
+            // The compositor may already have destroyed the buffer.
+        }
+        return null;
     }
 
     captureInsets(win, frame = win.get_frame_rect()) {
@@ -211,7 +258,10 @@ export class WindowAnimator {
                 return;
             this._abortPending(entry);
             entry.pending = false;
-            entry.destroyId = actor.connect('destroy', () => this._running.delete(win));
+            entry.destroyId = actor.connect('destroy', () => {
+                this._stopLayoutSpring(entry,true);
+                this._running.delete(win);
+            });
             hold(win.get_frame_rect());
             actor.ease({translation_x:0,translation_y:0,scale_x:1,scale_y:1,
                 mode:Clutter.AnimationMode.EASE_OUT_CUBIC,duration:ms,
@@ -219,6 +269,8 @@ export class WindowAnimator {
                     if (this._running.get(win) === entry)
                         this._finish(win, entry);
                 }});
+            if (this._running.get(win) === entry)
+                this._startLayoutSpring(entry,from,to);
         };
         const isReady = () => this._ready(win, actor, to, 3);
         const preview = () => {
@@ -315,8 +367,11 @@ export class WindowAnimator {
     }
 
     _begin(win, actor, from, to, ms, fade, soft) {
-        const destroyId = actor.connect('destroy', () => this._running.delete(win));
-        const entry = {actor, destroyId, fade, to:{...to}, pivot:actor.get_pivot_point()};
+        const entry = {actor,fade,to:{...to},pivot:actor.get_pivot_point()};
+        entry.destroyId = actor.connect('destroy', () => {
+            this._stopLayoutSpring(entry,true);
+            this._running.delete(win);
+        });
         this._running.set(win, entry);
 
         // O pivô fica no canto superior esquerdo do actor.
@@ -349,6 +404,59 @@ export class WindowAnimator {
             target.opacity = 255;
         }
         actor.ease(target);
+        if (fade === false && this._running.get(win) === entry)
+            this._startLayoutSpring(entry,from,to);
+    }
+
+    _startLayoutSpring(entry, from, to) {
+        const {actor} = entry;
+        if (!this._layoutWobble() || !this.allowed() || actor.opacity !== 255 ||
+            actor.__animationInfo || actor.get_effects?.().some(fx => fx instanceof Clutter.DeformEffect) ||
+            [...this._running.values()].filter(e => e.layoutEffect).length >= 2)
+            return;
+        const bend = (d,size) => {
+            const delta = Math.abs(size) >= Math.abs(d) ? size : d;
+            return Math.sign(delta)*Math.min(13,Math.abs(delta)*.09);
+        };
+        const dx=bend(to.x-from.x,to.width-from.width), dy=bend(to.y-from.y,to.height-from.height);
+        if (Math.max(Math.abs(dx),Math.abs(dy)) < 1.4)
+            return;
+        const transition = OWNED_TRANSFORMS.map(name => actor.get_transition(name)).find(Boolean);
+        if (!transition?.connect || transition.get_duration?.() < 110)
+            return;
+        try {
+            const effect = new LayoutMesh(dx,dy);
+            actor.add_effect_with_name(LAYOUT_MESH,effect);
+            entry.layoutEffect = effect;
+            entry.layoutTransition = transition;
+            entry.layoutFrameId = transition.connect('new-frame',(_transition,elapsed) => {
+                effect.phase = this._layoutWobble() ? elapsed/transition.get_duration() : 0;
+                effect.invalidate();
+                entry.layoutCaptureBounds = redrawDuringScreencast(actor, 32, 32,
+                    entry.layoutCaptureBounds);
+            });
+        } catch {
+            this._stopLayoutSpring(entry);
+        }
+    }
+
+    _stopLayoutSpring(entry, actorGone = false) {
+        const {layoutEffect,layoutTransition,layoutFrameId,actor} = entry;
+        if (!layoutEffect)
+            return;
+        entry.layoutEffect = null;
+        try {
+            if (layoutFrameId)
+                layoutTransition.disconnect(layoutFrameId);
+        } catch {
+            // The interrupted transition may already be disposed.
+        }
+        try {
+            if (!actorGone && actor.get_effect(LAYOUT_MESH) === layoutEffect)
+                actor.remove_effect(layoutEffect);
+        } catch {
+            // Do not interfere with restoring the actor's normal geometry.
+        }
     }
 
     continuityFrame(win) {
@@ -392,6 +500,7 @@ export class WindowAnimator {
                 return;
             }
             entry.actor.disconnect(entry.destroyId);
+            this._stopLayoutSpring(entry);
             this._stopOwned(entry);
             this._reset(entry.actor, entry.fade);
             entry.actor.set_pivot_point(...entry.pivot);
@@ -411,6 +520,7 @@ export class WindowAnimator {
         this._running.delete(win);
         try {
             entry.actor.disconnect(entry.destroyId);
+            this._stopLayoutSpring(entry);
             this._reset(entry.actor, entry.fade);
             entry.actor.set_pivot_point(...entry.pivot);
         } catch {
