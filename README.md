@@ -8,7 +8,7 @@ A GNOME Shell extension that automatically organizes application windows into cl
 
 Under Active Development
 
-Auto Tiler is already usable but may contain bugs or unexpected behaviour. New features, improvements and fixes are still being developed.
+Super Tiler is already usable but may contain bugs or unexpected behaviour. New features, improvements and fixes are still being developed.
 
 ## Features
 
@@ -21,7 +21,7 @@ Auto Tiler is already usable but may contain bugs or unexpected behaviour. New f
 Make sure Git is installed, then open a terminal and run:
 
 ```bash
-EXT_DIR="$HOME/.local/share/gnome-shell/extensions/auto-tiler@local"
+EXT_DIR="$HOME/.local/share/gnome-shell/extensions/super-tiler@local"
 
 git clone https://github.com/Samukafp/Auto-Tiler-for-Gnome-51-.git "$EXT_DIR"
 ```
@@ -33,7 +33,7 @@ This step is required for GNOME Shell to recognize the newly installed extension
 Once you have logged back in, open a terminal and run:
 
 ```bash
-gnome-extensions enable auto-tiler@local
+gnome-extensions enable super-tiler@local
 ```
 
 The extension should now be enabled and ready to use.
@@ -43,7 +43,7 @@ The extension should now be enabled and ready to use.
 To update the extension to the latest version, open a terminal and run:
 
 ```bash
-EXT_DIR="$HOME/.local/share/gnome-shell/extensions/auto-tiler@local"
+EXT_DIR="$HOME/.local/share/gnome-shell/extensions/super-tiler@local"
 
 git -C "$EXT_DIR" pull
 ```
@@ -57,7 +57,7 @@ To remove the extension, open a terminal and run:
 ```bash
 gnome-extensions disable auto-tiler@local
 
-rm -rf "$HOME/.local/share/gnome-shell/extensions/auto-tiler@local"
+rm -rf "$HOME/.local/share/gnome-shell/extensions/super-tiler@local"
 ```
 
 ## Compatibility
