@@ -1,4 +1,4 @@
-# Auto Tiler
+# Super Tiler
 
 A GNOME Shell extension that automatically organizes application windows into clean and efficient layouts.
 
