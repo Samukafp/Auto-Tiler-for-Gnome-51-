@@ -6,6 +6,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
+
 const FALLBACK_ICON = 'view-dual-symbolic';
 
 /** Ícone próprio da extensão (icons/auto-tiler-symbolic.svg); se faltar, um ícone do tema. */
@@ -47,6 +48,7 @@ class AutoTilerToggle extends QuickMenuToggle {
         addSwitch('Limite de janelas por workspace', 'limit-enabled');
         addSwitch('Mostrar a borda colorida', 'focus-border-enabled');
         addSwitch('Sem espaços com uma só janela', 'smart-gaps');
+
     }
 
     _sync() {

@@ -2,6 +2,175 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.auto-tiler" path="/org/gnome/shell/extensions/auto-tiler/">
 
+    <key name="system-monitor-enabled" type="b"><default>false</default><summary>Mostrar o monitor do sistema</summary></key>
+    <key name="system-monitor-cpu" type="b"><default>true</default><summary>Mostrar uso de CPU</summary></key>
+    <key name="system-monitor-memory" type="b"><default>true</default><summary>Mostrar uso de memória</summary></key>
+    <key name="system-monitor-temperature" type="b"><default>false</default><summary>Mostrar temperatura do CPU</summary></key>
+    <key name="system-monitor-storage" type="b"><default>true</default><summary>Mostrar espaço livre no disco</summary></key>
+    <key name="system-monitor-network" type="b"><default>true</default><summary>Mostrar velocidades de rede</summary></key>
+    <key name="system-monitor-interval" type="i"><range min="2" max="15"/><default>3</default><summary>Intervalo de leitura do monitor</summary></key>
+    <key name="system-monitor-display" type="i"><range min="0" max="3"/><default>0</default><summary>Ícones, valores ou siglas e valores</summary></key>
+    <key name="system-monitor-labels" type="b"><default>false</default><summary>Mostrar nomes abreviados das métricas</summary></key>
+    <key name="system-monitor-icon-size" type="i"><range min="10" max="24"/><default>16</default><summary>Tamanho dos ícones do monitor</summary></key>
+    <key name="system-monitor-spacing" type="i"><range min="4" max="24"/><default>10</default><summary>Espaço entre métricas do monitor</summary></key>
+    <key name="system-monitor-memory-units" type="i"><range min="0" max="2"/><default>0</default><summary>Mostrar RAM em percentagem, quantidade ou ambos</summary></key>
+    <key name="system-monitor-network-directions" type="i"><range min="0" max="2"/><default>0</default><summary>Mostrar receção, envio ou ambos na barra</summary></key>
+    <key name="system-monitor-network-units" type="i"><range min="0" max="1"/><default>0</default><summary>Mostrar velocidade em bytes ou bits por segundo</summary></key>
+
+    <key name="system-monitor-cpu-frequency" type="b"><default>false</default><summary>Mostrar frequência média do CPU</summary></key>
+    <key name="system-monitor-swap" type="b"><default>false</default><summary>Mostrar utilização da swap</summary></key>
+    <key name="system-monitor-uptime" type="b"><default>false</default><summary>Mostrar tempo desde o arranque</summary></key>
+    <key name="system-monitor-gpu" type="b"><default>false</default><summary>Mostrar utilização da GPU</summary></key>
+    <key name="system-monitor-gpu-temperature" type="b"><default>false</default><summary>Mostrar temperatura da GPU</summary></key>
+    <key name="system-monitor-vram" type="b"><default>false</default><summary>Mostrar memória da gráfica</summary></key>
+    <key name="system-monitor-hide-unavailable" type="b"><default>false</default><summary>Ocultar métricas indisponíveis na barra</summary></key>
+    <key name="system-monitor-gpu-source" type="i"><range min="0" max="3"/><default>0</default><summary>Escolher GPU: automática, NVIDIA, AMD ou Intel</summary></key>
+    <key name="system-monitor-vram-units" type="i"><range min="0" max="2"/><default>0</default><summary>Escolher as unidades da VRAM</summary></key>
+    <key name="system-monitor-disk-units" type="i"><range min="0" max="4"/><default>3</default><summary>Escolher espaço livre ou ocupado e percentagem ocupada</summary></key>
+    <key name="system-monitor-data-units" type="i"><range min="0" max="1"/><default>0</default><summary>Unidades decimais ou binárias para espaço e velocidade em bytes</summary></key>
+    <key name="system-monitor-icon-style" type="i"><range min="0" max="1"/><default>0</default><summary>Escolher ícones do Super Tiler ou do tema</summary></key>
+
+    <key name="launcher-enabled" type="b">
+      <default>true</default>
+      <summary>Menu de aplicações da extensão</summary>
+      <description>Substitui o botão Mostrar aplicações da dock pelo menu da extensão.</description>
+    </key>
+    <key name="launcher-button-first" type="b">
+      <default>false</default>
+      <summary>Botão do menu antes das aplicações na dock</summary>
+    </key>
+    <key name="launcher-button-icon" type="s">
+      <choices>
+        <choice value="open-menu-symbolic"/>
+        <choice value="view-app-grid-symbolic"/>
+        <choice value="view-grid-symbolic"/>
+        <choice value="starred-symbolic"/>
+        <choice value="system-run-symbolic"/>
+        <choice value="distro-archlinux"/>
+        <choice value="distro-debian"/>
+        <choice value="distro-fedora"/>
+        <choice value="distro-linuxmint"/>
+        <choice value="distro-nixos"/>
+        <choice value="distro-opensuse"/>
+        <choice value="distro-ubuntu"/>
+      </choices>
+      <default>'open-menu-symbolic'</default>
+      <summary>Ícone do botão do menu da dock</summary>
+    </key>
+    <key name="launcher-folders-first" type="b">
+      <default>false</default>
+      <summary>Pastas de aplicações antes das restantes aplicações</summary>
+    </key>
+    <key name="launcher-alphabetical" type="b">
+      <default>true</default>
+      <summary>Ordenar as aplicações por ordem alfabética</summary>
+    </key>
+    <key name="launcher-order" type="a{sas}">
+      <default>{}</default>
+      <summary>Ordem manual por página do menu de aplicações</summary>
+    </key>
+
+    <key name="dock-unified" type="b">
+      <default>false</default>
+      <summary>Juntar a dock e a barra superior</summary>
+    </key>
+    <key name="dock-style" type="s">
+      <choices>
+        <choice value="floating"/>
+        <choice value="full"/>
+        <choice value="adaptive"/>
+        <choice value="compact"/>
+      </choices>
+      <default>'compact'</default>
+      <summary>Estilo da barra de tarefas</summary>
+    </key>
+    <key name="dock-bar-reserve" type="b">
+      <default>true</default>
+      <summary>Espaço para a dock unificada</summary>
+    </key>
+    <key name="dock-bar-native-blur" type="b">
+      <default>true</default>
+      <summary>Desfoque fosco do fundo da barra</summary>
+    </key>
+    <key name="dock-bar-blur-radius" type="i">
+      <range min="4" max="48"/>
+      <default>28</default>
+      <summary>Intensidade do desfoque do fundo (px)</summary>
+    </key>
+    <key name="dock-bar-app-order" type="s">
+      <choices><choice value="native"/><choice value="alphabetical"/><choice value="manual"/></choices>
+      <default>'native'</default>
+      <summary>Ordem dos ícones de aplicações</summary>
+    </key>
+    <key name="dock-bar-manual-order" type="as">
+      <default>[]</default>
+      <summary>Posições manuais dos ícones</summary>
+    </key>
+    <key name="dock-bar-section-order" type="s">
+      <choices><choice value="standard"/><choice value="apps-left"/><choice value="apps-right"/></choices>
+      <default>'standard'</default>
+      <summary>Ordem das secções da barra</summary>
+    </key>
+    <key name="dock-bar-quick-divider" type="b">
+      <default>true</default>
+      <summary>Separador antes das definições rápidas</summary>
+    </key>
+    <key name="dock-icon-magnification" type="b">
+      <default>false</default>
+      <summary>Ampliação dos ícones sem depender do Flourish</summary>
+    </key>
+    <key name="dock-match-shell-style" type="b">
+      <default>false</default>
+      <summary>Estilo da dock nos menus e pastas do GNOME</summary>
+    </key>
+    <key name="dock-bar-alignment" type="s">
+      <choices><choice value="center"/><choice value="right"/></choices>
+      <default>'center'</default>
+      <summary>Alinhamento das aplicações na barra</summary>
+    </key>
+    <key name="dock-separators" type="b">
+      <default>false</default>
+      <summary>Separadores verticais na barra de tarefas</summary>
+    </key>
+    <key name="dock-music-pill" type="b">
+      <default>false</default>
+      <summary>Pílula de música na barra de tarefas</summary>
+    </key>
+
+    <key name="dock-task-labels" type="b">
+      <default>false</default>
+      <summary>Definição antiga de nomes das aplicações</summary>
+    </key>
+    <key name="dock-bar-icon-size" type="i">
+      <range min="18" max="64"/>
+      <default>32</default>
+      <summary>Tamanho dos ícones da barra (px)</summary>
+    </key>
+    <key name="dock-bar-height" type="i">
+      <range min="40" max="100"/>
+      <default>54</default>
+      <summary>Altura mínima da barra (px)</summary>
+    </key>
+    <key name="dock-bar-icon-spacing" type="i">
+      <range min="0" max="24"/>
+      <default>6</default>
+      <summary>Espaço entre os ícones (px)</summary>
+    </key>
+    <key name="dock-bar-side-margin" type="i">
+      <range min="0" max="80"/>
+      <default>8</default>
+      <summary>Margem lateral mínima da barra (px)</summary>
+    </key>
+    <key name="dock-bar-bottom-margin" type="i">
+      <range min="0" max="40"/>
+      <default>8</default>
+      <summary>Distância da barra à borda inferior (px)</summary>
+    </key>
+    <key name="dock-extra-indicators" type="b">
+      <default>true</default>
+      <summary>Mostrar os indicadores extra da barra superior</summary>
+    </key>
+
     <key name="tiling-enabled" type="b">
       <default>true</default>
       <summary>Tiling automático activo</summary>
@@ -58,14 +227,20 @@
 
     <key name="launch-fullscreen-workspace" type="b">
       <default>true</default>
-      <summary>Abrir em ecrã inteiro num workspace à parte</summary>
-      <description>Com o tiling ligado, mantém as janelas que arrancam em ecrã inteiro no workspace atual se estiver vazio. Se estiver ocupado, abre-as à parte. As novas janelas não se sobrepõem a um ecrã inteiro.</description>
+      <summary>Jogos e ecrã inteiro num workspace à parte</summary>
+      <description>Com o tiling ligado, abre jogos e janelas que arrancam em ecrã inteiro num workspace livre e segue a janela. Outras aplicações não disputam esse espaço.</description>
     </key>
 
     <key name="limit-enabled" type="b">
       <default>true</default>
       <summary>Limitar janelas por workspace</summary>
-      <description>Se desactivado, o limite deixa de mover janelas para outro workspace.</description>
+      <description>Se desactivado, o número de janelas deixa de obrigar a mudar de workspace.</description>
+    </key>
+
+    <key name="route-when-no-fit" type="b">
+      <default>true</default>
+      <summary>Workspace separado quando a janela não cabe</summary>
+      <description>Se os tamanhos mínimos não couberem na grelha, abre só a janela nova num workspace livre. É independente do limite de janelas.</description>
     </key>
 
     <key name="max-windows" type="i">
@@ -108,7 +283,7 @@
     </key>
     <key name="wobbly-size" type="b">
       <default>true</default>
-      <summary>Efeito elástico ao maximizar e desmaximizar</summary>
+      <summary>Efeito elástico ao maximizar, restaurar e mudar de ecrã inteiro</summary>
     </key>
     <key name="wobbly-size-strength" type="i">
       <range min="20" max="75"/>
@@ -321,6 +496,12 @@
       <summary>Largura da borda (px)</summary>
     </key>
 
+    <key name="panel-animations-enabled" type="b">
+      <default>true</default>
+      <summary>Animações da barra superior</summary>
+      <description>Anima a transição da barra flutuante e o realce dos workspaces.</description>
+    </key>
+
     <key name="floating-panel" type="b">
       <default>false</default>
       <summary>Barra superior flutuante</summary>
@@ -432,6 +613,20 @@
       <summary>Alternar o foco entre as janelas em tiling</summary>
     </key>
 
+    <key name="window-tabs-enabled" type="b">
+      <default>true</default>
+      <summary>Mostrar a opção de agrupar janelas em separadores</summary>
+    </key>
+
+    <key name="open-window-tabs" type="as">
+      <default>['&lt;Mod5&gt;g', '&lt;Control&gt;&lt;Alt&gt;g']</default>
+      <summary>Abrir o menu dos separadores de janelas</summary>
+    </key>
+
+    <key name="next-window-tab" type="as">
+      <default>[]</default>
+      <summary>Mostrar o separador seguinte do grupo de janelas</summary>
+    </key>
     <key name="toggle-pin" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;y']</default>
       <summary>Fixar / desafixar a janela em todos os workspaces</summary>

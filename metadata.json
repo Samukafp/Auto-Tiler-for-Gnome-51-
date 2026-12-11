@@ -1,9 +1,9 @@
 {
   "uuid": "auto-tiler@local",
-  "name": "Auto Tiler",
+  "name": "Super Tiler",
   "description": "Tiling automático para o GNOME Shell, inspirado no COSMIC. Respeita a maximização e o fullscreen nativos do GNOME: nunca os altera, nunca os remove.",
   "shell-version": ["51"],
   "session-modes": ["user", "unlock-dialog"],
   "settings-schema": "org.gnome.shell.extensions.auto-tiler",
-  "version-name": "2.2.1"
+  "version-name": "2.7.9"
 }

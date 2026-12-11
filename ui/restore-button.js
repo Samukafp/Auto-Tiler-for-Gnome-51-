@@ -13,7 +13,7 @@ const TOOLTIP_DELAY_MS = 500;
 const RestoreButton = GObject.registerClass(
 class AutoTilerRestoreButton extends PanelMenu.Button {
     constructor(onRestore) {
-        super(0.5, 'Auto Tiler: restaurar organização', true);
+        super(0.5, 'Super Tiler: restaurar organização', true);
         this._onRestore = onRestore;
         this.accessible_name = TOOLTIP_TEXT;
         this.visible = false;

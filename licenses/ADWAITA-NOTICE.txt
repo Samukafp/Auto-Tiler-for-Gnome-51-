@@ -1,0 +1,11 @@
+GNOME Project — Adwaita Icon Theme
+https://www.gnome.org/
+https://gitlab.gnome.org/GNOME/adwaita-icon-theme
+
+The monitor symbols cpu-frequency, storage, network and uptime use the
+Adwaita assets power-profile-performance-symbolic, drive-harddisk-symbolic,
+network-transmit-receive-symbolic and preferences-system-time-symbolic.
+SVG canvas, foreground attributes and optical sizing were normalized for the extension.
+Artwork made available under CC BY-SA 3.0 US (or LGPL-3.0); see the
+accompanying ADWAITA-COPYRIGHT.txt and the upstream project.
+https://creativecommons.org/licenses/by-sa/3.0/us/

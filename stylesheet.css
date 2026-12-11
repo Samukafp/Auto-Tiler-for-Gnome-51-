@@ -1,0 +1,131 @@
+/* Super Tiler’s custom bar. No styles are applied to the separate GNOME panel. */
+.super-tiler-taskbar {
+    padding: 1px 5px;
+    spacing: 6px;
+    background-color: rgba(25, 30, 37, 0.86);
+    border: 1px solid rgba(191, 212, 236, 0.34);
+    color: #eef0fb;
+}
+.super-tiler-taskbar-floating {
+    border-radius: 18px;
+    box-shadow: 0 4px 12px 0 rgba(0, 0, 0, 0.43);
+}
+.super-tiler-taskbar-full {
+    border-radius: 0;
+    box-shadow: none;
+}
+.super-tiler-taskbar-shelf,
+.super-tiler-taskbar-apps,
+.super-tiler-taskbar-music,
+.super-tiler-taskbar-tray {
+    spacing: 5px;
+}
+.super-tiler-taskbar-scroll {
+    padding: 0;
+}
+.super-tiler-taskbar-action {
+    border-radius: 8px;
+    color: #eef0fb;
+}
+.super-tiler-taskbar-item {
+    padding: 0;
+}
+.super-tiler-taskbar-item-content {
+    padding: 0;
+}
+.super-tiler-taskbar-launcher {
+    color: #eef0fb;
+}
+.super-tiler-taskbar-workspace {
+    padding: 0 7px;
+    color: #c7cddd;
+    font-weight: bold;
+}
+.super-tiler-taskbar-workspace-content {
+    spacing: 6px;
+}
+.super-tiler-taskbar-action:hover,
+.super-tiler-taskbar-action:focus,
+.super-tiler-taskbar .panel-button:hover,
+.super-tiler-taskbar .panel-button:focus {
+    background-color: rgba(224, 231, 255, 0.13);
+}
+.super-tiler-taskbar-action:active,
+.super-tiler-taskbar .panel-button:active,
+.super-tiler-taskbar .panel-button:checked {
+    background-color: rgba(224, 231, 255, 0.20);
+}
+.super-tiler-taskbar-item:checked .super-tiler-taskbar-item-content {
+    border-radius: 8px;
+    background-color: rgba(230, 233, 239, 0.13);
+}
+.super-tiler-taskbar .panel-button {
+    padding: 1px 6px;
+    min-height: 41px;
+    color: #eef0fb;
+    font-weight: bold;
+    border-radius: 10px;
+    transition-duration: 90ms;
+}
+.super-tiler-taskbar .super-tiler-taskbar-item:active,
+.super-tiler-taskbar .super-tiler-taskbar-item:hover {
+    background-color: transparent;
+}
+.super-tiler-taskbar .super-tiler-taskbar-item:checked:hover {
+    background-color: transparent;
+}
+.super-tiler-taskbar .super-tiler-taskbar-item:focus {
+    border: 1px solid rgba(224, 231, 255, 0.45);
+}
+.super-tiler-taskbar .clock-display .clock {
+    min-height: 38px;
+    padding: 0;
+    border-radius: 11px;
+}
+.super-tiler-taskbar .super-tiler-taskbar-clock-slot .panel-button {
+    padding: 1px 0;
+}
+.super-tiler-taskbar .super-tiler-taskbar-quick-slot .panel-button {
+    min-height: 42px;
+    padding: 0 6px;
+}
+.super-tiler-taskbar .super-tiler-taskbar-quick-slot .panel-status-indicators-box {
+    min-height: 38px;
+    spacing: 7px;
+    border-radius: 9px;
+}
+.super-tiler-taskbar .super-tiler-taskbar-quick-slot .panel-button:hover .panel-status-indicators-box,
+.super-tiler-taskbar .super-tiler-taskbar-quick-slot .panel-button:focus .panel-status-indicators-box {
+    background-color: transparent;
+}
+.super-tiler-taskbar .super-tiler-taskbar-quick-slot .system-status-icon {
+    icon-size: 21px;
+}
+.super-tiler-taskbar .panel-status-indicators-box {
+    spacing: 5px;
+}
+.super-tiler-taskbar .system-status-icon {
+    icon-size: 16px;
+}
+.super-tiler-taskbar-divider {
+    width: 1px;
+    height: 23px;
+    background-color: rgba(216, 225, 252, 0.21);
+    margin: 0 3px;
+}
+/* Overlay at the bottom, without shifting the icon up. */
+.super-tiler-taskbar-mark {
+    margin-bottom: 1px;
+    width: 4px;
+    height: 3px;
+    border-radius: 3px;
+    background-color: #9bacc9;
+}
+.super-tiler-taskbar-item:checked .super-tiler-taskbar-mark {
+    width: 12px;
+    background-color: #e6ecff;
+}
+
+.super-tiler-system-monitor-box { spacing: 9px; }
+.super-tiler-system-monitor-metric { spacing: 4px; }
+.super-tiler-system-monitor-icon { -st-icon-style: symbolic; }

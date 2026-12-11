@@ -14,7 +14,7 @@ const TOOLTIP_DELAY_MS = 500;
 const SendBackButtonActor = GObject.registerClass(
 class AutoTilerSendBackButton extends PanelMenu.Button {
     constructor(onAction) {
-        super(0.5, 'Auto Tiler: enviar janelas para o seu lugar', true);
+        super(0.5, 'Super Tiler: enviar janelas para o seu lugar', true);
         this._onAction = onAction;
         this.accessible_name = TOOLTIP_TEXT;
         this.visible = false;

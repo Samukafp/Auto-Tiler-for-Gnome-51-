@@ -53,14 +53,14 @@ export class DropHint {
         }
     }
 
-    hide() {
+    hide(immediate = false) {
         const widget = this._widget;
-        if (!widget?.visible || this._target === null)
+        if (!widget?.visible || (!immediate && this._target === null))
             return;
         this._target = null;
         const token = ++this._token;
         widget.remove_all_transitions();
-        if (!this._motion()) {
+        if (immediate || !this._motion()) {
             widget.opacity = 0;
             widget.hide();
             return;

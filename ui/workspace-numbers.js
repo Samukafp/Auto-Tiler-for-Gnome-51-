@@ -93,7 +93,7 @@ function findWorkspaceSwipeTracker() {
 const NumbersButton = GObject.registerClass(
 class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
     constructor(settings) {
-        super(0.0, 'Auto Tiler: workspaces', true);
+        super(0.0, 'Super Tiler: workspaces', true);
         this._settings = settings;
         this._locked = false;
         this._built = '';
@@ -146,9 +146,11 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
             for (const signal of signals)
                 this._ids.push([system, system.connect(signal, () => this._queueSlider())]);
         }
-        if (settings.gsettings?.connect)
-            this._ids.push([settings.gsettings, settings.gsettings.connect('changed::animations-enabled',
-                () => this._queueSlider())]);
+        if (settings.gsettings?.connect) {
+            for (const key of ['animations-enabled', 'panel-animations-enabled'])
+                this._ids.push([settings.gsettings, settings.gsettings.connect(`changed::${key}`,
+                    () => this._queueSlider())]);
+        }
         this.connect('scroll-event', (_a, event) => {
             const dir = event.get_scroll_direction();
             if (dir === Clutter.ScrollDirection.UP)
@@ -251,11 +253,16 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
         return this.mapped && this._box.mapped && this._slider.mapped;
     }
 
+    _motionAllowed() {
+        return this._settings.panelAnimationsEnabled !== false &&
+            motionEnabled(this._settings, St.Settings.get(), St.ReducedMotion?.REDUCE);
+    }
+
     _moveSlider(spot, animate, duration = SLIDE_MS) {
         this._target = spot;
         this._slider.remove_all_transitions();
         this._slider.height = this._box.get_height();
-        const motion = motionEnabled(this._settings, St.Settings.get(), St.ReducedMotion?.REDUCE);
+        const motion = this._motionAllowed();
         if (animate && motion && this._placed) {
             // Começa na posição REAL em que parou, inclusive após fullscreen.
             this._slider.ease({
@@ -315,7 +322,7 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
             const moving = this._slider.get_transition('translation-x') || this._slider.get_transition('width');
             const visibleMatches = near(this._slider.translation_x, spot.x) && near(this._slider.width, spot.w);
             const easingToTarget = moving && t && near(t.x, spot.x) && near(t.w, spot.w);
-            const motion = motionEnabled(this._settings, St.Settings.get(), St.ReducedMotion?.REDUCE);
+            const motion = this._motionAllowed();
             if ((!moving && visibleMatches) || (easingToTarget && motion))
                 return;
         }
@@ -333,11 +340,11 @@ class AutoTilerWorkspaceNumbers extends PanelMenu.Button {
                 return;
             this._trackerIds = [
                 tracker.connect('begin', () => {
-                    this._gesture = Boolean(this._style.slider) && this._readyToSlide();
+                    this._gesture = this._motionAllowed() && Boolean(this._style.slider) && this._readyToSlide();
                     this._slider.remove_all_transitions();
                 }),
                 tracker.connect('update', (_t, progress) => {
-                    if (!this._gesture || !this._readyToSlide())
+                    if (!this._gesture || !this._motionAllowed() || !this._readyToSlide())
                         return;
                     const spot = this._spotAt(progress);
                     if (spot) {

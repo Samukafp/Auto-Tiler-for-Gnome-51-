@@ -6,10 +6,9 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
-import GObject from 'gi://GObject';
 import St from 'gi://St';
 import {motionEnabled, transformedFrame} from '../lib/motion.js';
-import {redrawDuringScreencast} from './recording-redraw.js';
+import {sameRect} from '../lib/layout.js';
 
 const WAIT_OPEN_MS = 500; // aberturas: apps lentas (Nautilus) demoram a assumir o tamanho do tiling
 const WAIT_BROUGHT_MS = 96; // escolher uma janela já aberta não espera o timeout de uma app nova
@@ -19,34 +18,19 @@ const OPEN_TOLERANCE_PX = 24;
 const WAIT_MS = 120;
 const FADE_OUT_WAIT_MS = 48;
 const WAIT_RESIZE_MS = 250; // mudança de tamanho: espera que a app redesenhe (apps GTK4/Firefox demoram)
+const WAIT_PAINTED_RESIZE_MS = 320;
+const PAINTED_SETTLE_MS = 32;
+const SIZE_STEP_PX = 24; // grelha de células, arredondamento ou tamanho mínimo aprendido
+const MAX_CAPTURE_BORDER = 192;
 
 const OWNED_TRANSFORMS = ['translation-x', 'translation-y', 'scale-x', 'scale-y'];
-const LAYOUT_MESH = 'auto-tiler-layout-spring';
-const LayoutMesh = GObject.registerClass(class AutoTilerLayoutMesh extends Clutter.DeformEffect {
-    _init(dx,dy) {
-        super._init();
-        this.dx = dx;
-        this.dy = dy;
-        this.phase = 0;
-        this.set_n_tiles(12,12);
-    }
-
-    vfunc_modify_paint_volume() { return false; }
-
-    vfunc_deform_vertex(w,h,v) {
-        if (w <= 0 || h <= 0 || this.phase <= 0 || this.phase >= 1)
-            return;
-        const x = v.x/w, y = v.y/h, p = this.phase;
-        const wave = Math.sin(2*Math.PI*p) * (1-p) ** 1.4;
-        v.x += this.dx * (0.2 + 0.8*Math.sin(Math.PI*y)) * (2*x-1) * wave;
-        v.y += this.dy * (0.2 + 0.8*Math.sin(Math.PI*x)) * (2*y-1) * wave;
-    }
-});
+const MAX_LAYOUT_WOBBLES = 4; // bound GPU paint layers even on very wide workspaces
 
 export class WindowAnimator {
-    constructor(layoutWobble = () => false) {
+    constructor(layoutWobble = () => false, createLayoutWobble = () => null) {
         this._running = new Map(); // Meta.Window -> {actor, destroyId}
         this._layoutWobble = layoutWobble;
+        this._createLayoutWobble = createLayoutWobble;
     }
 
     /** Respeita a definição de animações do GNOME. */
@@ -97,7 +81,7 @@ export class WindowAnimator {
         } else if (previous && previous.actor === actor) {
             if (!previous.visible)
                 from = transformedFrame(previous.to, actor);
-            const opacityNow = actor.opacity;
+            const opacityNow = previous.layoutLayer?.active ? previous.layoutLayer.opacity : actor.opacity;
             this._running.delete(win);
             actor.disconnect(previous.destroyId);
             this._stopLayoutSpring(previous);
@@ -216,16 +200,26 @@ export class WindowAnimator {
     captureMotion(win, frame) {
         try {
             const actor = win.get_compositor_private();
-            if (!actor?.mapped || actor.__animationInfo || actor.opacity !== 255 ||
-                actor.get_transition?.('opacity'))
-                return null;
             const pending = this._running.get(win);
+            const opacity = pending?.layoutLayer?.active ? pending.layoutLayer.opacity : actor?.opacity;
+            if (!actor?.mapped || actor.__animationInfo || opacity !== 255 || actor.get_transition?.('opacity'))
+                return null;
             if (pending?.visible && pending.pending && pending.actor === actor)
                 return {from:{...pending.source}, insets:pending.insets};
             const insets = this.captureInsets(win, frame);
-            if (!insets || insets.width < -3 || insets.height < -3 ||
-                insets.width > 64 || insets.height > 64)
+            if (!insets || !Object.values(insets).every(Number.isFinite) ||
+                insets.width < -3 || insets.height < -3 ||
+                insets.width > MAX_CAPTURE_BORDER || insets.height > MAX_CAPTURE_BORDER ||
+                Math.abs(insets.x) > MAX_CAPTURE_BORDER || Math.abs(insets.y) > MAX_CAPTURE_BORDER)
                 return null; // não inferir sombras a partir de um buffer ainda desfasado
+            // A large CSD shadow is valid, but not a previous larger buffer
+            // mistaken for the current frame during a pending configure.
+            if (insets.width > 64 || insets.height > 64) {
+                if (!this._ready(win, actor, frame, 3, insets) ||
+                    insets.x < -3 || insets.y < -3 ||
+                    insets.x > insets.width + 3 || insets.y > insets.height + 3)
+                    return null;
+            }
             return {from:transformedFrame(frame, actor), insets};
         } catch {
             return null;
@@ -253,16 +247,17 @@ export class WindowAnimator {
             actor.set({translation_x:from.x - frame.x, translation_y:from.y - frame.y,
                 scale_x:from.width/frame.width,scale_y:from.height/frame.height});
         };
-        const finishHolding = () => {
+        const finishHolding = frame => {
             if (this._running.get(win) !== entry)
                 return;
             this._abortPending(entry);
             entry.pending = false;
+            entry.to = {...frame}; // the terminal/client may round the requested size
             entry.destroyId = actor.connect('destroy', () => {
                 this._stopLayoutSpring(entry,true);
                 this._running.delete(win);
             });
-            hold(win.get_frame_rect());
+            hold(frame);
             actor.ease({translation_x:0,translation_y:0,scale_x:1,scale_y:1,
                 mode:Clutter.AnimationMode.EASE_OUT_CUBIC,duration:ms,
                 onStopped: () => {
@@ -270,19 +265,51 @@ export class WindowAnimator {
                         this._finish(win, entry);
                 }});
             if (this._running.get(win) === entry)
-                this._startLayoutSpring(entry,from,to);
+                this._startLayoutSpring(entry,from,frame);
         };
-        const isReady = () => this._ready(win, actor, to, 3);
+        const valid = () => this.allowed() && actor.mapped && !actor.__animationInfo && !win.minimized &&
+            !win.is_fullscreen() && !win.maximized_horizontally && !win.maximized_vertically;
+        const confirmed = () => {
+            const frame = win.get_frame_rect();
+            return this._ready(win, actor, frame, 3, insets) ? frame : null;
+        };
+        const near = frame => frame && sameRect(frame, to, SIZE_STEP_PX) && !sameRect(frame, from, 3);
+        const rememberPainted = frame => {
+            if (!near(frame) || (entry.candidate && sameRect(frame, entry.candidate, 0)))
+                return;
+            entry.candidate = {...frame};
+            if (entry.settleId)
+                GLib.Source.remove(entry.settleId);
+            entry.settleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PAINTED_SETTLE_MS, () => {
+                entry.settleId = 0;
+                try {
+                    const stable = valid() ? confirmed() : null;
+                    if (stable && sameRect(stable, entry.candidate, 0))
+                        finishHolding(stable);
+                    else
+                        entry.candidate = null;
+                } catch {
+                    this.cancel(win);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        };
         const preview = () => {
             try {
-                if (!actor.mapped || actor.__animationInfo || win.minimized || win.is_fullscreen()) {
+                if (!valid()) {
                     this.cancel(win);
-                } else if (isReady()) {
-                    finishHolding();
-                } else if (insets) {
+                    return;
+                }
+                const frame = confirmed();
+                if (frame && sameRect(frame, to, 3)) {
+                    finishHolding(frame);
+                    return;
+                }
+                if (insets) {
                     hold({x:actor.x+insets.x,y:actor.y+insets.y,
                         width:actor.width-insets.width,height:actor.height-insets.height});
                 }
+                rememberPainted(frame);
             } catch (e) {
                 this.cancel(win);
                 console.error('[auto-tiler] regresso à grelha:', e);
@@ -295,16 +322,17 @@ export class WindowAnimator {
                 for (const name of ['position-changed', 'size-changed'])
                     entry.winIds.push(win.connect(name, preview));
             }
-            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAIT_RESIZE_MS, () => {
+            entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAIT_PAINTED_RESIZE_MS, () => {
                 entry.timeoutId = 0;
-                // On a slow client, prefer the real visible geometry to a
-                // second delayed move from an old position. The final check
-                // covers an allocation that didn't emit a position signal.
+                // If the app committed a different size (window minima,
+                // terminal size increments), ease to what it really painted.
+                // Resetting the hold here would visibly cut to that size.
                 try {
-                    if (isReady() && actor.mapped && !actor.__animationInfo && !win.minimized && !win.is_fullscreen())
-                        finishHolding();
+                    const painted = valid() ? confirmed() : null;
+                    if (painted && (!sameRect(painted, from, 3) || sameRect(painted, to, 3)))
+                        finishHolding(painted);
                     else
-                        this.cancel(win);
+                        this.cancel(win); // no real configure landed: nothing to animate
                 } catch {
                     this.cancel(win);
                 }
@@ -318,17 +346,24 @@ export class WindowAnimator {
     }
 
     /** O actor já mostra a geometria nova (frame e posição do buffer confirmados)? */
-    _ready(win, actor, to, tol = 2) {
+    _ready(win, actor, to, tol = 2, insets = null) {
         try {
             const frame = win.get_frame_rect();
             const buffer = win.get_buffer_rect();
-            return Math.abs(frame.x - to.x) <= tol && Math.abs(frame.y - to.y) <= tol &&
+            const borderW = buffer.width - frame.width, borderH = buffer.height - frame.height;
+            const borderTol = Math.max(tol, 8);
+            const painted = insets ?
+                Math.abs(borderW - insets.width) <= borderTol &&
+                Math.abs(borderH - insets.height) <= borderTol &&
+                Math.abs(frame.x - buffer.x - insets.x) <= borderTol &&
+                Math.abs(frame.y - buffer.y - insets.y) <= borderTol :
+                borderW <= 64 && borderH <= 64;
+            return painted && Math.abs(frame.x - to.x) <= tol && Math.abs(frame.y - to.y) <= tol &&
                 Math.abs(frame.width - to.width) <= tol && Math.abs(frame.height - to.height) <= tol &&
                 // O Mutter pode já dar como tamanho o PEDIDO; o buffer é o que a app realmente desenhou
                 // (inclui sombras, nunca é menor que a janela): se não cobre o destino, a app ainda
                 // não redimensionou e a janela veria-se pequena.
                 buffer.width >= to.width - tol && buffer.height >= to.height - tol &&
-                buffer.width <= frame.width + 64 && buffer.height <= frame.height + 64 &&
                 Math.abs(actor.width - buffer.width) <= 3 && Math.abs(actor.height - buffer.height) <= 3 &&
                 Math.abs(actor.x - buffer.x) <= 1 && Math.abs(actor.y - buffer.y) <= 1;
         } catch {
@@ -367,7 +402,7 @@ export class WindowAnimator {
     }
 
     _begin(win, actor, from, to, ms, fade, soft) {
-        const entry = {actor,fade,to:{...to},pivot:actor.get_pivot_point()};
+        const entry = {win,actor,fade,to:{...to},pivot:actor.get_pivot_point()};
         entry.destroyId = actor.connect('destroy', () => {
             this._stopLayoutSpring(entry,true);
             this._running.delete(win);
@@ -409,54 +444,31 @@ export class WindowAnimator {
     }
 
     _startLayoutSpring(entry, from, to) {
-        const {actor} = entry;
-        if (!this._layoutWobble() || !this.allowed() || actor.opacity !== 255 ||
-            actor.__animationInfo || actor.get_effects?.().some(fx => fx instanceof Clutter.DeformEffect) ||
-            [...this._running.values()].filter(e => e.layoutEffect).length >= 2)
-            return;
-        const bend = (d,size) => {
-            const delta = Math.abs(size) >= Math.abs(d) ? size : d;
-            return Math.sign(delta)*Math.min(13,Math.abs(delta)*.09);
-        };
-        const dx=bend(to.x-from.x,to.width-from.width), dy=bend(to.y-from.y,to.height-from.height);
-        if (Math.max(Math.abs(dx),Math.abs(dy)) < 1.4)
+        const {actor, win} = entry;
+        const enabled = () => this._layoutWobble(win, actor) && this.allowed();
+        if (!enabled() || actor.opacity !== 255 || actor.__animationInfo ||
+            actor.get_effects?.().some(fx => fx instanceof Clutter.DeformEffect) ||
+            [...this._running.values()].filter(e => e.layoutLayer?.active).length >= MAX_LAYOUT_WOBBLES)
             return;
         const transition = OWNED_TRANSFORMS.map(name => actor.get_transition(name)).find(Boolean);
-        if (!transition?.connect || transition.get_duration?.() < 110)
+        if (!transition?.connect)
             return;
         try {
-            const effect = new LayoutMesh(dx,dy);
-            actor.add_effect_with_name(LAYOUT_MESH,effect);
-            entry.layoutEffect = effect;
-            entry.layoutTransition = transition;
-            entry.layoutFrameId = transition.connect('new-frame',(_transition,elapsed) => {
-                effect.phase = this._layoutWobble() ? elapsed/transition.get_duration() : 0;
-                effect.invalidate();
-                entry.layoutCaptureBounds = redrawDuringScreencast(actor, 32, 32,
-                    entry.layoutCaptureBounds);
-            });
-        } catch {
-            this._stopLayoutSpring(entry);
+            entry.layoutLayer = this._createLayoutWobble(win, actor, transition, from, to, enabled);
+        } catch (error) {
+            // Optional paint layer: the existing affine animation keeps working.
+            console.debug('[auto-tiler] molas do tiling:', error);
         }
     }
 
     _stopLayoutSpring(entry, actorGone = false) {
-        const {layoutEffect,layoutTransition,layoutFrameId,actor} = entry;
-        if (!layoutEffect)
-            return;
-        entry.layoutEffect = null;
-        try {
-            if (layoutFrameId)
-                layoutTransition.disconnect(layoutFrameId);
-        } catch {
-            // The interrupted transition may already be disposed.
-        }
-        try {
-            if (!actorGone && actor.get_effect(LAYOUT_MESH) === layoutEffect)
-                actor.remove_effect(layoutEffect);
-        } catch {
-            // Do not interfere with restoring the actor's normal geometry.
-        }
+        const layer = entry.layoutLayer;
+        entry.layoutLayer = null;
+        layer?.stop(actorGone);
+    }
+
+    wobbling(actor) {
+        return Boolean(this._running.get(actor?.meta_window)?.layoutLayer?.active);
     }
 
     continuityFrame(win) {
@@ -466,11 +478,11 @@ export class WindowAnimator {
 
     visualFrame(win) {
         const entry = this._running.get(win);
-        if (!entry || !entry.actor.mapped || entry.actor.opacity <= 1)
+        if (!entry || !entry.actor.mapped || (entry.layoutLayer?.active ? entry.layoutLayer.opacity : entry.actor.opacity) <= 1)
             return null;
         if (entry.pending)
             return entry.visible ? entry.source : null;
-        return transformedFrame(entry.to, entry.actor);
+        return transformedFrame(entry.visible ? this._liveFrame(win, entry.actor) ?? entry.to : entry.to, entry.actor);
     }
 
     /** Há alguma animação nossa a decorrer ou à espera de um buffer? */

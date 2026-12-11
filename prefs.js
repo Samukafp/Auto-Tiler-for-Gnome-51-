@@ -6,6 +6,7 @@ import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 import {WORKSPACE_STYLES} from './lib/workspace-styles.js';
+import {formatOpenTabsShortcuts, OPEN_TABS_KEY, parseOpenTabsShortcuts} from './lib/tab-shortcuts.js';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 // Predefinições de animação (null = valor por omissão do schema).
@@ -45,17 +46,18 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         const effects = this._effectsGroup(settings);
         const shortcuts = this._shortcutsGroup(settings);
 
-        // Cinco abas curtas: cabem na barra de baixo mesmo numa janela estreita.
+        // Abas curtas para a navegação nas preferências.
         const pages = [
             ['Geral', 'preferences-system-symbolic', [
                 this._group('Tiling', 'Como as janelas se organizam', [
                     'Tiling automático', 'Proporção por omissão', 'Lado onde as janelas novas abrem',
                     'Janelas novas entram em tiling', 'Pré-visualização ao redimensionar',
                     'Mostrar tracinho na divisão', 'Efeito gelatinoso ao largar',
-                    'Sem animação nativa ao maximizar/desmaximizar (experimental)', 'Trocar janelas ao arrastar']),
+                    'Trocar janelas ao arrastar',
+                    'Separadores de janelas']),
                 this._group('Limite por workspace', 'A janela a mais passa para o workspace seguinte', [
                     'Limitar janelas por workspace', 'Máximo de janelas por workspace',
-                    'Abrir em ecrã inteiro num workspace à parte']),
+                    'Jogos e ecrã inteiro num workspace à parte']),
                 this._group('Janelas flutuantes', 'Diálogos, avisos do sistema e as definições de extensões são sempre flutuantes', [
                     'Janelas flutuantes sempre à frente', 'Tiling em reprodutores de vídeo',
                     'Aplicações flutuantes (WM_CLASS / app-id, separados por vírgulas)']),
@@ -66,26 +68,35 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                 this._group('Espaços entre janelas', null, [
                     'Usar espaçamentos', 'Espaçamento interno', 'Espaçamento externo',
                     'Sem espaçamentos com uma só janela']),
-                this._group('Dock', 'Deixa livre a faixa da dock (como o COSMIC)', [
-                    'Deixar espaço para a dock', 'Medir a dock automaticamente', 'Margem extra sobre a dock',
-                    'Altura manual para a dock']),
                 this._group('Borda da janela focada', 'Gradiente entre duas cores que gira à volta da janela', [
                     'Mostrar borda', 'Esconder a borda com o tiling desligado', 'Espessura (px)',
                     'Arredondamento (px)', 'Cores do wallpaper', 'Primeira cor', 'Segunda cor',
                     'Velocidade do gradiente']),
                 this._group('Atividades', null, ['Pré-visualizações nítidas']),
-                this._group('Barra superior', 'Também no ecrã de bloqueio', [
-                    'Barra flutuante', 'Ilhas na barra flutuante', 'Arredondamento da barra flutuante (px)', 'Distância da barra ao topo (px)', 'Espaço abaixo da barra (px)',
-                    'Números de workspace na barra', 'Estilo dos números de workspace',
-                    'Botão de restaurar na barra']),
+            ]],
+            ['Dock', 'view-grid-symbolic', [
+                this._taskbarGroup(settings),
+                this._group('Espaço para a dock separada', 'Só se aplica quando a barra de tarefas única está desligada', [
+                    'Deixar espaço para a dock', 'Medir a dock automaticamente', 'Margem extra sobre a dock',
+                    'Altura manual para a dock']),
+            ]],
+            ['Barra superior', 'view-more-symbolic', [
+                this._group('Barra flutuante', 'Também no ecrã de bloqueio', [
+                    'Barra flutuante', 'Ilhas na barra flutuante', 'Arredondamento da barra flutuante (px)',
+                    'Distância da barra ao topo (px)', 'Espaço abaixo da barra (px)']),
+                this._group('Workspaces', null, [
+                    'Números de workspace na barra', 'Estilo dos números de workspace']),
+                this._group('Animações', null, ['Animações da barra superior']),
+                this._group('Botões', null, ['Botão de restaurar na barra']),
             ]],
             ['Animações', 'media-playback-start-symbolic', [
                 this._presetsGroup(settings),
                 this._group('Janelas', 'Respeitam também a definição de animações do GNOME', [
-                    'Animações', 'Duração das animações (ms)', 'Desmaximizar sem encolher (experimental)',
+                    'Animações', 'Duração das animações (ms)', 'Sem animação nativa de mudança de tamanho',
+                    'Regresso rápido ao tiling (experimental)',
                     'Esconder a janela até ter o tamanho certo', 'Fade ao abrir janelas novas',
                     'Duração do fade ao abrir (ms)', 'Janelas elásticas ao arrastar',
-                    'Efeito elástico ao maximizar e desmaximizar', 'Intensidade do efeito elástico (%)',
+                    'Efeito elástico ao mudar o tamanho da janela', 'Intensidade do efeito elástico (%)',
                     'Duração do efeito elástico (ms)', 'Efeito elástico nos reajustes do tiling',
                     'Efeito da dock ao minimizar e restaurar', 'Efeito da dock ao abrir aplicações',
                     'Duração do efeito da dock (ms)']),
@@ -93,6 +104,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                     'Borda desliza entre janelas', 'Duração do deslize da borda (ms)',
                     'Fade da borda ao mudar de foco', 'Duração do fade da borda (ms)']),
             ]],
+            ['Monitor', 'utilities-system-monitor-symbolic', this._systemMonitorGroups(settings)],
             ['Atalhos', 'input-keyboard-symbolic', [shortcuts]],
             ['Avançado', 'emblem-system-symbolic', [effects, this._advancedGroup(window, settings)]],
         ];
@@ -110,6 +122,178 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                 page.add(group);
             window.add(page);
         }
+    }
+
+    _systemMonitorGroups(settings) {
+        const group = new Adw.PreferencesGroup({title: 'Monitor do sistema',
+            description: 'Na barra superior; na barra de tarefas única, ativa também Indicadores extra no separador Dock.'});
+        const appearance = new Adw.PreferencesGroup({title: 'Aspeto na barra',
+            description: 'Clica no monitor para ver todas as leituras, mesmo no modo só com ícones.'});
+        const units = new Adw.PreferencesGroup({title: 'Unidades e leituras'});
+        const toggle = new Adw.SwitchRow({title: 'Mostrar monitor do sistema',
+            subtitle: 'Não precisa do Vitals. As leituras param quando o indicador fica invisível.'});
+        settings.bind('system-monitor-enabled', toggle, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(toggle);
+        const add = (target, row) => {
+            toggle.bind_property('active', row, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+            target.add(row);
+        };
+        const spin = (target, key, title, lower, upper) => {
+            const row = new Adw.SpinRow({title, digits:0, adjustment:
+                new Gtk.Adjustment({lower, upper, step_increment:1, page_increment:3})});
+            settings.bind(`system-monitor-${key}`, row, 'value', Gio.SettingsBindFlags.DEFAULT);
+            add(target, row);
+        };
+        const connections = [];
+        const combo = (target, key, title, labels) => {
+            key = `system-monitor-${key}`;
+            const row = new Adw.ComboRow({title, model:Gtk.StringList.new(labels)});
+            const sync = () => { row.selected = settings.get_int(key); };
+            sync();
+            row.connect('notify::selected', () => {
+                if (row.selected < labels.length && row.selected !== settings.get_int(key))
+                    settings.set_int(key, row.selected);
+            });
+            connections.push(settings.connect(`changed::${key}`, sync));
+            add(target, row);
+        };
+        for (const [id, title] of [['cpu','Uso do CPU'], ['cpu-frequency','Frequência média do CPU'],
+            ['memory','Memória RAM'], ['swap','Memória swap'], ['temperature','Temperatura do CPU'],
+            ['gpu','Uso da GPU'], ['gpu-temperature','Temperatura da GPU'], ['vram','Memória da gráfica (VRAM)'],
+            ['storage','Disco do sistema'], ['network','Velocidade da rede'], ['uptime','Tempo desde o arranque']]) {
+            const row = new Adw.SwitchRow({title});
+            settings.bind(`system-monitor-${id}`, row, 'active', Gio.SettingsBindFlags.DEFAULT);
+            add(group, row);
+        }
+        spin(group, 'interval', 'Intervalo de atualização (segundos)', 2, 15);
+        combo(appearance, 'display', 'Mostrar na barra', ['Ícones e valores', 'Só valores', 'Só ícones', 'Siglas e valores']);
+        const labels = new Adw.SwitchRow({title:'Mostrar nomes abreviados', subtitle:'Exemplo: CPU 18% ou RAM 32%.'});
+        settings.bind('system-monitor-labels', labels, 'active', Gio.SettingsBindFlags.DEFAULT);
+        add(appearance, labels);
+        combo(appearance, 'icon-style', 'Estilo dos ícones', ['GNOME / Adwaita (fixo)', 'Seguir o tema instalado']);
+        const unavailable = new Adw.SwitchRow({title:'Ocultar leituras indisponíveis na barra', subtitle:'Continuam listadas no menu do Monitor.'});
+        settings.bind('system-monitor-hide-unavailable', unavailable, 'active', Gio.SettingsBindFlags.DEFAULT);
+        add(appearance, unavailable);
+        spin(appearance, 'icon-size', 'Tamanho dos ícones (px)', 10, 24);
+        spin(appearance, 'spacing', 'Espaço entre indicadores (px)', 4, 24);
+        combo(units, 'memory-units', 'Memória RAM na barra', ['Percentagem', 'Quantidade usada', 'Percentagem e quantidade']);
+        combo(units, 'vram-units', 'VRAM na barra', ['Percentagem', 'Quantidade usada', 'Percentagem e quantidade']);
+        combo(units, 'disk-units', 'Disco do sistema na barra', ['Espaço livre', 'Percentagem ocupada', 'Livre e percentagem', 'Espaço ocupado', 'Ocupado e percentagem']);
+        combo(units, 'gpu-source', 'Gráfica a monitorizar', ['Automática (principal)', 'NVIDIA', 'AMD', 'Intel']);
+        combo(units, 'network-directions', 'Tráfego na barra', ['Receção e envio', 'Só receção', 'Só envio']);
+        combo(units, 'network-units', 'Unidades da rede', ['Bytes por segundo', 'Bits por segundo']);
+        combo(units, 'data-units', 'Unidades de espaço e de bytes/s', ['Decimais (MB, GB)', 'Binárias (MiB, GiB)']);
+        group.connect('destroy', () => connections.forEach(id => settings.disconnect(id)));
+        return [group, appearance, units];
+    }
+
+    _taskbarGroup(settings) {
+        const group = new Adw.PreferencesGroup({
+            title: 'Barra de tarefas',
+            description: 'Ícones das aplicações ao centro, relógio e controlos do sistema à direita, no monitor principal.',
+        });
+        const unified = new Adw.SwitchRow({
+            title: 'Juntar dock e barra superior',
+            subtitle: 'Ao desligar, voltam a aparecer separadas. Não altera as definições da Dash to Dock.',
+        });
+        settings.bind('dock-unified', unified, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(unified);
+        const styles = ['compact', 'floating', 'full', 'adaptive'];
+        const style = new Adw.ComboRow({
+            title: 'Estilo da barra',
+            subtitle: 'No estilo KDE, a barra quase enche a largura e encosta às margens ao maximizar.',
+            model: Gtk.StringList.new(['Compacta', 'Flutuante', 'Largura total', 'Adaptativa (estilo KDE)']),
+        });
+        const syncStyle = () => {
+            const index = styles.indexOf(settings.get_string('dock-style'));
+            if (style.selected !== index)
+                style.selected = index < 0 ? 0 : index;
+        };
+        syncStyle();
+        style.connect('notify::selected', () => {
+            const value = styles[style.selected];
+            if (value && value !== settings.get_string('dock-style'))
+                settings.set_string('dock-style', value);
+        });
+        const styleSignal = settings.connect('changed::dock-style', syncStyle);
+        // Não deixar a referência à ComboRow pendurada nas definições quando a janela fecha.
+        unified.bind_property('active', style, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        group.add(style);
+
+        const align = new Adw.ComboRow({
+            title: 'Alinhar aplicações',
+            model: Gtk.StringList.new(['Ao centro', 'À direita']),
+        });
+        const syncAlign = () => {
+            const index = settings.get_string('dock-bar-alignment') === 'right' ? 1 : 0;
+            if (align.selected !== index) align.selected = index;
+        };
+        syncAlign();
+        align.connect('notify::selected', () => {
+            const value = align.selected === 1 ? 'right' : 'center';
+            if (value !== settings.get_string('dock-bar-alignment'))
+                settings.set_string('dock-bar-alignment', value);
+        });
+        const alignSignal = settings.connect('changed::dock-bar-alignment', syncAlign);
+        unified.bind_property('active', align, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        group.add(align);
+
+        const comboSignals = [styleSignal, alignSignal];
+        for (const [key, title, subtitle, choices, labels] of [
+            ['dock-bar-app-order', 'Ordem dos ícones', 'Para mover um ícone manualmente, clica nele com o botão direito.',
+                ['native', 'alphabetical', 'manual'], ['Fixadas primeiro', 'Alfabética', 'Manual']],
+            ['dock-bar-section-order', 'Ordem das secções', 'Escolhe onde ficam as aplicações em relação aos espaços de trabalho e aos controlos do sistema.',
+                ['standard', 'apps-left', 'apps-right'], ['Aplicações entre as secções', 'Aplicações primeiro', 'Aplicações no fim']],
+        ]) {
+            const row = new Adw.ComboRow({title, subtitle, model: Gtk.StringList.new(labels)});
+            const sync = () => {
+                const index = Math.max(0, choices.indexOf(settings.get_string(key)));
+                if (row.selected !== index) row.selected = index;
+            };
+            sync();
+            row.connect('notify::selected', () => {
+                const value = choices[row.selected];
+                if (value && value !== settings.get_string(key)) settings.set_string(key, value);
+            });
+            comboSignals.push(settings.connect('changed::' + key, sync));
+            unified.bind_property('active', row, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+            group.add(row);
+        }
+        group.connect('destroy', () => comboSignals.forEach(id => settings.disconnect(id)));
+
+        for (const [key, title, subtitle] of [
+            ['dock-bar-reserve', 'Espaço para a dock', 'Deixa a barra sempre visível. Desligado, aparece ao levar o rato à borda inferior ou ao abrir a Vista Geral.'],
+            ['dock-bar-native-blur', 'Desfoque fosco do fundo', 'Desfoca o que está atrás da barra sem mudar a sua cor. Não precisa do Blur my Shell.'],
+            ['dock-bar-quick-divider', 'Separador nas definições rápidas', 'Separa rede, volume e energia dos outros indicadores.'],
+            ['dock-icon-magnification', 'Ampliação integrada dos ícones', 'Usa a onda integrada quando o Flourish não estiver disponível ou não tiver ampliação configurada.'],
+            ['dock-separators', 'Separadores verticais', 'Linhas finas entre as secções da barra.'],
+            ['dock-music-pill', 'Pílula de música', 'Mostra o que está a tocar em leitores multimédia compatíveis.'],
+            ['dock-extra-indicators', 'Indicadores extra da barra superior', 'Mostra também os indicadores adicionais, como o monitor do sistema ou o Vitals.'],
+        ]) {
+            const row = new Adw.SwitchRow({title, subtitle});
+            settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
+            unified.bind_property('active', row, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+            group.add(row);
+        }
+        for (const [key, title, lower, upper, subtitle] of [
+            ['dock-bar-icon-size', 'Tamanho dos ícones (px)', 18, 64, 'Usa os ícones do teu tema.'],
+            ['dock-bar-blur-radius', 'Intensidade do desfoque (px)', 4, 48, 'Só desfoca o fundo da barra; os ícones continuam nítidos.'],
+            ['dock-bar-height', 'Altura mínima (px)', 40, 100, 'A barra cresce se os ícones ou os controlos precisarem de mais espaço.'],
+            ['dock-bar-icon-spacing', 'Distância entre ícones (px)', 0, 24, ''],
+            ['dock-bar-side-margin', 'Margem lateral mínima (px)', 0, 80, 'Para os estilos compacta, flutuante e adaptativa quando flutua.'],
+            ['dock-bar-bottom-margin', 'Distância à borda inferior (px)', 0, 40, 'Só quando a barra estiver a flutuar.'],
+        ]) {
+            const row = new Adw.SpinRow({title, subtitle,
+                adjustment: new Gtk.Adjustment({lower, upper, step_increment: 1})});
+            settings.bind(key, row, 'value', Gio.SettingsBindFlags.DEFAULT);
+            unified.bind_property('active', row, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+            group.add(row);
+        }
+        const skin = new Adw.SwitchRow({title: 'Estilo da barra nos menus e pastas do GNOME',
+            subtitle: 'Aplica o aspeto da barra às superfícies do GNOME, sem alterar fundos ou wallpapers.'});
+        settings.bind('dock-match-shell-style', skin, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(skin);
+        return group;
     }
 
     /** Recolhe as linhas (por título) em vez de as pôr já num grupo. */
@@ -176,7 +360,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
     _advancedGroup(window, settings) {
         const group = new Adw.PreferencesGroup({title: 'Manutenção'});
         const about = new Adw.ActionRow({
-            title: 'Auto Tiler',
+            title: this.metadata.name,
             subtitle: `Versão ${this.metadata['version-name'] ?? '?'}`,
         });
         group.add(about);
@@ -189,7 +373,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         button.connect('clicked', () => {
             const dialog = new Adw.AlertDialog({
                 heading: 'Repor todas as definições?',
-                body: 'Todas as opções do Auto Tiler voltam ao valor por omissão.',
+                body: `Todas as opções do ${this.metadata.name} voltam ao valor por omissão.`,
             });
             dialog.add_response('cancel', 'Cancelar');
             dialog.add_response('reset', 'Repor');
@@ -306,9 +490,16 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         enabled.bind_property('active', max, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
         group.add(max);
 
+        const space = new Adw.SwitchRow({
+            title: 'Workspace separado quando a janela não cabe',
+            subtitle: 'Só se os tamanhos mínimos não couberem na grelha. Não altera o limite por número de janelas.',
+        });
+        settings.bind('route-when-no-fit', space, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(space);
+
         const fullscreen = new Adw.SwitchRow({
-            title: 'Abrir em ecrã inteiro num workspace à parte',
-            subtitle: 'Se o workspace estiver vazio, fica lá. Novas janelas abrem à parte enquanto houver uma app em ecrã inteiro.',
+            title: 'Jogos e ecrã inteiro num workspace à parte',
+            subtitle: 'Ao abrir um jogo ou uma app em ecrã inteiro, muda para um workspace livre e segue a janela. Outras apps abrem à parte.',
         });
         settings.bind('launch-fullscreen-workspace', fullscreen, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(fullscreen);
@@ -334,6 +525,13 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         });
         settings.bind('default-ratio', ratio, 'value', Gio.SettingsBindFlags.DEFAULT);
         group.add(ratio);
+
+        const tabs = new Adw.SwitchRow({
+            title: 'Separadores de janelas',
+            subtitle: 'Usa o atalho de teclado para escolher as janelas que partilham uma posição no tiling',
+        });
+        settings.bind('window-tabs-enabled', tabs, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(tabs);
 
         return group;
     }
@@ -479,6 +677,14 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
         settings.bind('floating-on-top', onTop, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(onTop);
 
+        const panelAnimations = new Adw.SwitchRow({
+            title: 'Animações da barra superior',
+            subtitle: 'Anima o encaixe da barra e o realce dos workspaces. Respeita a opção geral e as animações do GNOME.',
+        });
+        settings.bind('panel-animations-enabled', panelAnimations, 'active', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('animations-enabled', panelAnimations, 'sensitive', Gio.SettingsBindFlags.GET);
+        group.add(panelAnimations);
+
         const wsNumbers = new Adw.SwitchRow({
             title: 'Números de workspace na barra',
             subtitle: 'Estilo Hyprland: 1 2 3 com o activo realçado, em vez dos pontos do GNOME',
@@ -570,14 +776,14 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
             ['wobbly-drag', 'Janelas elásticas ao arrastar',
                 'Usa as molas do Compiz Windows Effect sem alterar o tiling; cede a vez ao efeito Compiz se estiver ligado'],
             ['wobbly-layout', 'Efeito elástico nos reajustes do tiling',
-                'Dobra ligeiramente a janela durante o movimento automático da extensão.'],
+                'Usa as mesmas molas e a mesma borda do arrasto quando a extensão move ou redimensiona janelas.'],
         ]) {
             const row = new Adw.SwitchRow({title, subtitle});
             settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
             group.add(row);
         }
-        const sizeFx = new Adw.SwitchRow({title:'Efeito elástico ao maximizar e desmaximizar',
-            subtitle:'Também se aplica ao entrar e sair de ecrã inteiro.'});
+        const sizeFx = new Adw.SwitchRow({title:'Efeito elástico ao mudar o tamanho da janela',
+            subtitle:'Ao maximizar, desmaximizar ou entrar e sair de ecrã inteiro.'});
         settings.bind('wobbly-size',sizeFx,'active',Gio.SettingsBindFlags.DEFAULT);
         group.add(sizeFx);
         for (const [key,title,lower,upper,step] of [
@@ -615,7 +821,7 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
 
         const fastUnmax = new Adw.SwitchRow({
             title: 'Regresso rápido ao tiling (experimental)',
-            subtitle: 'Aplica o layout mais cedo ao sair de maximização/ecrã inteiro. Uma janela única já tem regresso rápido por omissão',
+            subtitle: 'Tenta regressar à grelha mais cedo mesmo sem posição anterior conhecida.',
         });
         settings.bind('fast-unmaximize', fastUnmax, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(fastUnmax);
@@ -799,7 +1005,8 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
     _shortcutsGroup(settings) {
         const group = new Adw.PreferencesGroup({
             title: 'Atalhos',
-            description: 'Formato GTK, por exemplo <Super>f ou <Control><Alt>t.',
+            description: 'Formato GTK, por exemplo <Super>f ou <Control><Alt>t. ' +
+                'Ctrl+Alt+←/→ para separadores só funciona se as setas não estiverem atribuídas no GNOME.',
         });
 
         for (const [key, title] of [
@@ -811,12 +1018,19 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
             ['swap-up', 'Trocar a janela com a de cima'],
             ['swap-down', 'Trocar a janela com a de baixo'],
             ['focus-next', 'Alternar o foco entre as janelas em tiling'],
+            [OPEN_TABS_KEY, 'Abrir menu de separadores (atalhos separados por vírgula)'],
+            ['next-window-tab', 'Separador seguinte do grupo (vazio = sem atalho)'],
             ['toggle-pin', 'Fixar / desafixar a janela em todos os workspaces'],
         ]) {
+            const isOpenTabs = key === OPEN_TABS_KEY;
+            const displayValue = () => {
+                const chords = settings.get_strv(key);
+                return isOpenTabs ? formatOpenTabsShortcuts(chords) : chords[0] ?? '';
+            };
             const row = new Adw.EntryRow({
                 title,
                 show_apply_button: true,
-                text: settings.get_strv(key)[0] ?? '',
+                text: displayValue(),
             });
             row.connect('apply', () => {
                 const text = row.text.trim();
@@ -825,16 +1039,17 @@ export default class AutoTilerPreferences extends ExtensionPreferences {
                     row.remove_css_class('error');
                     return;
                 }
-                const [valid] = Gtk.accelerator_parse(text);
-                if (valid) {
-                    settings.set_strv(key, [text]);
+                const parse = shortcut => Gtk.accelerator_parse(shortcut);
+                const chords = isOpenTabs ? parseOpenTabsShortcuts(text, parse) : (parse(text)[0] ? [text] : null);
+                if (chords) {
+                    settings.set_strv(key, chords);
                     row.remove_css_class('error');
                 } else {
                     row.add_css_class('error');
                 }
             });
             settings.connect(`changed::${key}`, () => {
-                const text = settings.get_strv(key)[0] ?? '';
+                const text = displayValue();
                 if (row.text !== text)
                     row.text = text;
             });

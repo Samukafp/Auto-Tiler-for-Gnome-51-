@@ -1,13 +1,16 @@
 import Clutter from 'gi://Clutter';
-import Cogl from 'gi://Cogl';
+import {consumeTabVisibilityTransition} from '../lib/window-tabs.js';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {isLaunchHelper} from '../lib/policy.js';
 import {clamp, chooseDockTarget, genieTiles, genieVertex, sizeWobbleVertex} from '../lib/desktop-motion.js';
 import {CompizWobblyMesh, WOBBLY_TILES} from '../lib/compiz/wobbly-mesh.js';
 import {redrawDuringScreencast, screencastActive, traceRecording} from './recording-redraw.js';
+import {clearRecordingDepth} from './recording-depth.js';
+import {composeWobble, placeWobble} from './wobble-surface.js';
 
 const WOBBLE = 'auto-tiler-drag-wobble';
 const GENIE = 'auto-tiler-minimize-genie';
@@ -28,27 +31,7 @@ const Mesh = GObject.registerClass(class AutoTilerDesktopMesh extends Clutter.De
     }
 
     vfunc_paint_target(node, context) {
-        if (screencastActive()) {
-            try {
-                const fb = context.get_framebuffer();
-                // Stage paint_view clears depth. Stage paint_to_framebuffer
-                // in Mutter 51.1 doesn't, but DeformEffect depth-tests both.
-                // Clear only depth in offscreen targets, never the image.
-                if (Cogl.Offscreen && fb instanceof Cogl.Offscreen && Cogl.BufferBit?.DEPTH &&
-                    !this.get_actor()?.peek_stage_views?.().some(view => view.get_framebuffer?.() === fb)) {
-                    fb.clear4f(Cogl.BufferBit.DEPTH, 0,0,0,0);
-                    if (!this._capturePaintLogged) {
-                        this._capturePaintLogged = true;
-                        traceRecording(this.captureKind, 'profundidade da captura limpa');
-                    }
-                }
-            } catch (e) {
-                if (!this._capturePaintFailed) {
-                    this._capturePaintFailed = true;
-                    console.debug(`[auto-tiler] gravação: falha ao limpar profundidade: ${e.message}`);
-                }
-            }
-        }
+        clearRecordingDepth(this, context, this.captureKind);
         super.vfunc_paint_target(node, context);
     }
 
@@ -75,11 +58,13 @@ function externalEnabled(uuid) {
 }
 
 export class DesktopEffects {
-    constructor(settings, cancelLayoutMotion, makeWobbleOutline = () => null, dockIcons = () => []) {
+    constructor(settings, cancelLayoutMotion, makeWobbleOutline = () => null, dockIcons = () => [],
+        monitorSettling = () => false) {
         this._settings = settings;
         this._cancelLayoutMotion = cancelLayoutMotion;
         this._makeWobbleOutline = makeWobbleOutline;
         this._dockIcons = dockIcons;
+        this._monitorSettling = monitorSettling;
         this._shell = global.window_manager;
         this._wm = Main.wm;
         this._signals = [];
@@ -102,10 +87,12 @@ export class DesktopEffects {
             on(this._shell, 'minimize', safe((shell, actor) => {
                 if (this._drag?.actor === actor)
                     this._stopWobble();
-                this._startGenie(shell, actor, false);
+                if (!consumeTabVisibilityTransition(actor.meta_window, false))
+                    this._startGenie(shell, actor, false);
             }), true);
             on(this._shell, 'unminimize', safe((shell, actor) => {
-                this._startGenie(shell, actor, true);
+                if (!consumeTabVisibilityTransition(actor.meta_window, true))
+                    this._startGenie(shell, actor, true);
             }), true);
             on(this._shell, 'kill-window-effects', safe((_shell, actor) => this._stopActor(actor)), true);
             on(this._shell, 'destroy', safe((_shell, actor) => this._stopActor(actor)), true);
@@ -123,7 +110,7 @@ export class DesktopEffects {
         const system = St.Settings.get();
         // Interactive grabs already arrive from the compositor after the
         // session can accept input. No fixed post-login animation embargo.
-        return !Main.layoutManager._startingUp && !Main.overview.visible &&
+        return !this._monitorSettling() && !Main.layoutManager._startingUp && !Main.overview.visible &&
             this._settings.get_boolean('animations-enabled') &&
             this._settings.get_boolean(key) && system.enable_animations &&
             (!St.ReducedMotion || system.reducedMotion !== St.ReducedMotion.REDUCE);
@@ -134,7 +121,7 @@ export class DesktopEffects {
         this._stopWobble();
         const moving = op === Meta.GrabOp.MOVING ||
             (Meta.GrabOp.MOVING_UNCONSTRAINED !== undefined && op === Meta.GrabOp.MOVING_UNCONSTRAINED);
-        if (!moving || !this._allowed('wobbly-drag') || externalEnabled(COMPIZ_WOBBLE) ||
+        if (!moving || isLaunchHelper(win) || !this._allowed('wobbly-drag') || externalEnabled(COMPIZ_WOBBLE) ||
             !WOBBLE_WINDOW_TYPES.has(win?.get_window_type()) || win.is_attached_dialog?.() ||
             win.allows_move?.() === false || win.is_fullscreen() || win.minimized ||
             win.maximized_horizontally || win.maximized_vertically)
@@ -149,9 +136,37 @@ export class DesktopEffects {
         this._paintWobble(win, actor, parent, data);
     }
 
+    decorateSizeSnapshot(snapshot, duration) {
+        if (!this._allowed('wobbly-size') || externalEnabled(COMPIZ_WOBBLE))
+            return null;
+        const name = 'auto-tiler-size-snapshot-wobble';
+        const gain = .56 * clamp(this._settings.get_int('wobbly-size-strength'),20,75) / 100;
+        let phase = 0;
+        let previous = null;
+        const data = {tiles:12, vertex:(u,v,w,h) => sizeWobbleVertex(u,v,w,h,u*w,v*h,
+            snapshot.scale_x, snapshot.scale_y, gain, phase, false)};
+        const effect = new Mesh(WOBBLE, data, 'maximização');
+        const timer = new Clutter.Timeline({actor:snapshot, duration});
+        snapshot.add_effect_with_name(name,effect);
+        const frameId = timer.connect('new-frame', (_t,elapsed) => {
+            phase = clamp(elapsed / duration,0,1);
+            effect.invalidate();
+            previous = redrawDuringScreencast(snapshot, 16, 16, previous);
+        });
+        timer.start();
+        return () => {
+            timer.disconnect(frameId);
+            timer.stop();
+            if (snapshot.get_effect(name) === effect)
+                snapshot.remove_effect(effect);
+        };
+    }
+
     requestSizeWobble(actor, old, restoring, fullscreen = false, leavingFullscreen = false) {
-        this._cancelSizeRequest();
         const win = actor?.meta_window;
+        if (isLaunchHelper(win))
+            return false;
+        this._cancelSizeRequest();
         const parent = global.window_group?.get_parent();
         if (!win || win.get_window_type() !== Meta.WindowType.NORMAL ||
             (win.is_fullscreen() && !fullscreen && !leavingFullscreen) ||
@@ -231,7 +246,7 @@ export class DesktopEffects {
         try {
             // Composite both textures before applying one deformation. Two
             // separately tessellated rectangles can drift between mesh nodes.
-            const adapter = this._composeWobble(entry, data);
+            const adapter = composeWobble(entry, data, this._makeWobbleOutline);
             const {surface} = entry;
             const gain = size ? clamp(this._settings.get_int('wobbly-size-strength'),20,75)/100 : 0;
             const maxSlide = 6 + 46*gain;
@@ -245,7 +260,7 @@ export class DesktopEffects {
             const timeline = entry.timeline = new Clutter.Timeline({actor:surface,
                 duration:size ? Math.ceil(size.remaining) : 600000});
             parent.insert_child_above(surface, global.window_group);
-            this._placeWobble(entry);
+            placeWobble(entry);
             surface.add_effect_with_name(WOBBLE, effect);
             entry.outline?.area.queue_repaint();
             surface.opacity = entry.opacity;
@@ -287,7 +302,7 @@ export class DesktopEffects {
                         if (dx || dy)
                             data.move(dx, dy);
                     }
-                    this._placeWobble(entry);
+                    placeWobble(entry);
                     if (data.moving || data.dirty || entry.released) {
                         data.step(ms);
                         data.dirty = false;
@@ -318,102 +333,6 @@ export class DesktopEffects {
             this._stopWobble();
             throw error;
         }
-    }
-
-    _composeWobble(entry, data) {
-        let outline;
-        let group;
-        try {
-            outline = this._makeWobbleOutline(entry.win);
-            if (!outline)
-                return data; // keep the original direct mesh when no outline is visible
-            group = new Clutter.Actor({reactive:false, clip_to_allocation:false,
-                layout_manager:new Clutter.FixedLayout()});
-            group.add_child(outline.area);
-            group.insert_child_below(entry.clone, outline.area);
-            entry.outline = outline;
-            entry.surface = group;
-            entry.padX = entry.padY = 0;
-            return {tiles:data.tiles, vertex:(u,v,w,h) => {
-                const px = entry.padX, py = entry.padY;
-                const [x,y] = data.displacedPoint(u*w-px, v*h-py, entry.paintWidth, entry.paintHeight);
-                return [x+px,y+py];
-            }};
-        } catch (error) {
-            if (group && entry.clone.get_parent() === group)
-                group.remove_child(entry.clone);
-            outline?.area.destroy();
-            group?.destroy();
-            console.error('[auto-tiler] contorno elástico:', error);
-            return data;
-        }
-    }
-
-    _outlineBox(entry) {
-        const {outline, win} = entry;
-        const {area} = outline;
-        if (!outline.enabled()) {
-            area.hide();
-            return null;
-        }
-        const frame = win.get_frame_rect(), buffer = win.get_buffer_rect();
-        // The stroke was entirely outside the frame. Put its inner pixel
-        // over the window edge to cover fractional-scale antialiasing.
-        const pad = Math.max(0,outline.width()-1);
-        const x = frame.x-buffer.x-pad, y = frame.y-buffer.y-pad;
-        const w = frame.width+2*pad, h = frame.height+2*pad;
-        if (![x,y,w,h].every(Number.isFinite) || w <= 1 || h <= 1) {
-            area.hide();
-            return null;
-        }
-        return {x,y,w,h};
-    }
-
-    _placeWobble(entry) {
-        const {actor, clone, surface, outline} = entry;
-        const [x, y] = actor.get_transformed_position();
-        const [width, height] = actor.get_transformed_size();
-        if (![x, y, width, height].every(Number.isFinite) || width <= 1 || height <= 1)
-            return;
-        const baseWidth = actor.width, baseHeight = actor.height;
-        if (baseWidth <= 1 || baseHeight <= 1)
-            return;
-        if (entry.paintWidth !== baseWidth || entry.paintHeight !== baseHeight) {
-            clone.set_size(baseWidth, baseHeight);
-            entry.paintWidth = baseWidth;
-            entry.paintHeight = baseHeight;
-        }
-        const sx = width / baseWidth, sy = height / baseHeight;
-        let padX = 0, padY = 0;
-        if (outline) {
-            const box = this._outlineBox(entry);
-            // Always leave a small, stable padding even if focus changes.
-            const pad = Math.ceil(outline.width())+2;
-            padX = Math.max(pad, Math.ceil(-(box?.x ?? 0))+1);
-            padY = Math.max(pad, Math.ceil(-(box?.y ?? 0))+1);
-            const w = padX+Math.max(baseWidth+pad, (box?.x ?? 0)+(box?.w ?? 0)+1);
-            const h = padY+Math.max(baseHeight+pad, (box?.y ?? 0)+(box?.h ?? 0)+1);
-            entry.padX = padX;
-            entry.padY = padY;
-            if (surface.width !== w || surface.height !== h)
-                surface.set_size(w,h);
-            if (clone.x !== padX || clone.y !== padY)
-                clone.set_position(padX,padY);
-            if (box) {
-                const {area} = outline;
-                if (area.x !== padX+box.x || area.y !== padY+box.y)
-                    area.set_position(padX+box.x,padY+box.y);
-                if (area.width !== box.w || area.height !== box.h)
-                    area.set_size(box.w,box.h);
-                if (!area.visible)
-                    area.show();
-            }
-        }
-        const left = x-padX*sx, top = y-padY*sy;
-        if (surface.x !== left || surface.y !== top)
-            surface.set_position(left,top);
-        if (surface.scale_x !== sx || surface.scale_y !== sy)
-            surface.set_scale(sx,sy);
     }
 
     _releaseWobble(entry) {
@@ -480,7 +399,7 @@ export class DesktopEffects {
     }
 
     wantsDockOpen(win, allowMaximized = false) {
-        return this._allowed('genie-open') && !externalEnabled(COMPIZ_LAMP) &&
+        return !isLaunchHelper(win) && this._allowed('genie-open') && !externalEnabled(COMPIZ_LAMP) &&
             win.get_window_type() === Meta.WindowType.NORMAL && !win.minimized && !win.is_fullscreen() &&
             !win.get_transient_for?.() && !win.is_attached_dialog?.() &&
             (allowMaximized || (!win.maximized_horizontally && !win.maximized_vertically));
@@ -518,7 +437,7 @@ export class DesktopEffects {
         const complete = restoring ? wm?._unminimizeWindowDone : wm?._minimizeWindowDone;
         const parent = global.window_group?.get_parent();
         // Only take over a native animation the Shell already started.
-        if (!this._allowed(key) || externalEnabled(COMPIZ_LAMP) ||
+        if (isLaunchHelper(win) || !this._allowed(key) || externalEnabled(COMPIZ_LAMP) ||
             parent !== Main.layoutManager.uiGroup || !parent ||
             (opening ? (!win || !this.wantsDockOpen(win)) :
                 (!running?.has(actor) || typeof complete !== 'function')) ||
@@ -660,6 +579,10 @@ export class DesktopEffects {
         this._stopWobble();
         for (const actor of [...this._lamps.keys()])
             this._stopGenie(actor);
+    }
+
+    interrupt() {
+        this._stopAll();
     }
 
     destroy() {

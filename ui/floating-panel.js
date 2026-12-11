@@ -40,11 +40,12 @@ function openBlurSettings() {
 export class FloatingPanel {
     /** @param {{openBlur?: () => object|null}} [options] (os testes injectam as definições do Blur my Shell) */
     constructor(settings, {openBlur = openBlurSettings, startupBusy = () => false,
-        pendingOpeningUnmaximize = () => false} = {}) {
+        pendingOpeningUnmaximize = () => false, nativeSizeBusy = () => false} = {}) {
         this._settings = settings;
         this._openBlur = openBlur;
         this._startupBusy = startupBusy;
         this._pendingOpeningUnmaximize = pendingOpeningUnmaximize;
+        this._nativeSizeBusy = nativeSizeBusy;
         this._panel = Main.panel;
         this._saved = null; // estado original do painel, guardado ao flutuar pela primeira vez
         this._floating = false;
@@ -56,7 +57,7 @@ export class FloatingPanel {
         this._initialized = false; // a 1.ª aplicação (ao ligar) não anima
         this._changedIds = ['changed::floating-panel', 'changed::floating-panel-radius', 'changed::tiling-enabled',
             'changed::floating-panel-top', 'changed::floating-panel-bottom', 'changed::animations-enabled',
-            'changed::floating-panel-islands', 'changed::unmaximize-on-open']
+            'changed::floating-panel-islands', 'changed::unmaximize-on-open', 'changed::panel-animations-enabled']
             .map(name => settings.gsettings.connect(name, () => this._updateLater()));
         this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._updateLater());
         this._visibilityId = Main.layoutManager.panelBox?.connect('notify::visible', () => this._updateLater());
@@ -66,7 +67,7 @@ export class FloatingPanel {
             watchMotion.push('notify::reduced-motion');
         this._systemAnimationsIds = watchMotion.map(signal =>
             this._systemAnimations.connect(signal, () => this._updateLater()));
-        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._updateLater());
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this.wakeRefresh());
         // Janelas maximizadas/fullscreen: ouve cada janela (as existentes e as novas) e o workspace activo.
         this._watched = new Map();
         for (const actor of global.get_window_actors?.() ?? [])
@@ -106,6 +107,19 @@ export class FloatingPanel {
         this._watched.delete(win);
     }
 
+    setSuppressed(suppressed) {
+        if (this._destroyed || Boolean(this._suppressed) === suppressed)
+            return;
+        this._suppressed = suppressed;
+        if (!suppressed) {
+            this._updateLater();
+            return;
+        }
+        this._clearDockDelay();
+        this._resetMotion();
+        this._dock();
+    }
+
     /** Há uma janela maximizada (os 2 eixos) ou em fullscreen no monitor da barra, no workspace activo? */
     _covered() {
         const monitor = Main.layoutManager.primaryMonitor;
@@ -136,7 +150,7 @@ export class FloatingPanel {
      */
     dockedInset(monitor, area) {
         const primary = Main.layoutManager.primaryMonitor;
-        if (this._destroyed || !this._settings.floatingPanel || !area || monitor !== primary?.index)
+        if (this._destroyed || this._suppressed || !this._settings.floatingPanel || !area || monitor !== primary?.index)
             return 0;
         // Usa a área *publicada* pelo Mutter, não o estado visual da barra. A
         // strut do painel pode demorar um frame a chegar e não deve contar duas vezes.
@@ -150,6 +164,8 @@ export class FloatingPanel {
 
     /** O Blur my Shell desenha o fundo dentro do panelBox, que tem padding: deslocá-lo de volta. */
     _alignBlurGroups(reset = false) {
+        if (this._suppressed && !reset)
+            return;
         const box = Main.layoutManager.panelBox;
         if (!box)
             return;
@@ -161,12 +177,27 @@ export class FloatingPanel {
         }
     }
 
+    interrupt() {
+        if (this._idle)
+            GLib.Source.remove(this._idle);
+        this._idle = 0;
+        this._clearDockDelay();
+        this._resetMotion();
+    }
+
+    wakeRefresh() {
+        this.interrupt();
+        this._floatKey = null;
+        this._initialized = false;
+        this._updateLater();
+    }
+
     refresh() {
         this._updateLater();
     }
 
     _updateLater() {
-        if (this._idle || this._destroyed)
+        if (this._idle || this._destroyed || this._suppressed)
             return;
         this._idle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._idle = 0;
@@ -182,22 +213,26 @@ export class FloatingPanel {
     }
 
     _motionAllowed() {
-        return !this._startupBusy() && this._settings.animationsEnabled && this._systemAnimations.enable_animations &&
+        return !this._startupBusy() && this._settings.animationsEnabled &&
+            this._settings.panelAnimationsEnabled !== false && this._systemAnimations.enable_animations &&
             (!St.ReducedMotion || this._systemAnimations.reducedMotion !== St.ReducedMotion.REDUCE);
     }
 
     _update() {
-        if (this._destroyed)
+        if (this._destroyed || this._suppressed)
             return;
         const monitor = Main.layoutManager.primaryMonitor;
         const box = Main.layoutManager.panelBox;
         const fullscreen = Boolean(monitor?.inFullscreen);
         const enabled = this._settings.floatingPanel;
+        const nativeBusy = enabled && !fullscreen && Boolean(this._nativeSizeBusy?.(monitor?.index));
+        if (this._deferredBoxStyle && !nativeBusy && !this._morphing)
+            this._commitDeferredBoxStyle();
         const want = enabled && !this._covered();
         const was = this._floating;
         const motion = this._motionAllowed();
         // Ecrã inteiro: o próprio Shell esconde a barra. Não animar um actor escondido.
-        if (!fullscreen && enabled && this._initialized && motion && was && !want && !this._dockReady) {
+        if (!fullscreen && enabled && this._initialized && motion && was && !want && !this._dockReady && !nativeBusy) {
             this._delayTimer ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, DOCK_DELAY_MS, () => {
                 this._delayTimer = 0;
                 this._dockReady = true;
@@ -219,45 +254,63 @@ export class FloatingPanel {
         const newConfig = want && key !== this._floatKey;
         const animate = enabled && this._initialized && was !== want && motion && box?.visible &&
             !fullscreen && monitor?.width > 2 * MARGIN_SIDE;
+        if (nativeBusy && was !== want && !animate)
+            return;
         if (was !== want || newConfig) {
             const panel = this._panel;
             const dockStyle = this._saved ? this._saved.style : panel?.get_style?.() ?? null;
             // Guarda o estado visual actual, incluindo uma transição invertida a meio.
+            const beginX = was ? MARGIN_SIDE : 0;
+            const beginY = was ? this._floatTop : 0;
+            const physical = this._deferredBoxStyle ?? {x: beginX, y: beginY};
             const old = animate && panel ? {
-                x: (was ? MARGIN_SIDE : 0) + panel.translation_x,
-                y: (was ? this._floatTop : 0) + panel.translation_y,
-                width: (monitor.width - (was ? 2 * MARGIN_SIDE : 0)) * panel.scale_x,
+                x: physical.x + panel.translation_x,
+                y: physical.y + panel.translation_y,
+                width: (monitor.width - 2 * physical.x) * panel.scale_x,
                 radius: this._paintedRadius ?? 0,
             } : null;
             this._resetMotion();
-            if (want) {
-                this._floatKey = key;
-                this._floatTop = top;
-                this._float(radius, old?.radius ?? radius);
-            } else {
-                this._dock();
+
+            // Animate the visible panel immediately. Keep its published work
+            // area stable until Shell finishes the native window animation.
+            const deferred = old && nativeBusy ? {x: beginX, y: beginY, style: undefined} : null;
+            this._captureBoxStyle = deferred;
+            try {
+                if (want) {
+                    this._floatKey = key;
+                    this._floatTop = top;
+                    this._float(radius, old?.radius ?? radius);
+                } else {
+                    this._dock();
+                }
+            } finally {
+                this._captureBoxStyle = null;
             }
             if (old && panel) {
+                this._deferredBoxStyle = deferred;
                 const endX = want ? MARGIN_SIDE : 0;
                 const endY = want ? top : 0;
                 const endW = monitor.width - 2 * endX;
+                const layoutX = deferred?.x ?? endX;
+                const layoutY = deferred?.y ?? endY;
+                const layoutW = monitor.width - 2 * layoutX;
+                const toScale = endW / layoutW;
+                const toY = endY - layoutY;
                 this._motionPivot = panel.get_pivot_point();
                 panel.set_pivot_point(0, 0);
-                panel.translation_x = old.x - endX;
-                panel.translation_y = old.y - endY;
-                panel.scale_x = old.width / endW;
+                panel.translation_x = old.x - layoutX;
+                panel.translation_y = old.y - layoutY;
+                panel.scale_x = old.width / layoutW;
                 this._morphing = true;
-                // A largura e o raio seguem a mesma transição: não há relógio
-                // separado nem alterações às definições do blur em cada frame.
                 const morph = this._shapeMorph = {
                     start: old.radius, end: want ? radius : 0,
-                    scale: panel.scale_x, y: panel.translation_y, dockStyle, signal: 0,
+                    scale: panel.scale_x, y: panel.translation_y, toScale, toY, dockStyle, signal: 0,
                 };
-                const prop = Math.abs(morph.scale - 1) > 1e-6 ? 'scale-x' : 'translation-y';
+                const prop = Math.abs(morph.scale - toScale) > 1e-6 ? 'scale-x' : 'translation-y';
                 morph.signal = panel.connect?.(`notify::${prop}`, () => this._stepShape(morph)) ?? 0;
                 this._paintShape(old.radius, morph);
                 panel.ease({
-                    translation_x: 0, translation_y: 0, scale_x: 1,
+                    translation_x: endX - layoutX, translation_y: toY, scale_x: toScale,
                     duration: Math.min(this._settings.animationDuration, MORPH_MAX_MS),
                     mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
                     onStopped: finished => {
@@ -276,15 +329,41 @@ export class FloatingPanel {
         this._initialized = true;
     }
 
+    _setBoxStyle(style) {
+        if (this._captureBoxStyle)
+            this._captureBoxStyle.style = style;
+        else
+            Main.layoutManager.panelBox?.set_style(style);
+    }
+
+    _commitDeferredBoxStyle() {
+        const deferred = this._deferredBoxStyle;
+        if (!deferred)
+            return;
+        this._deferredBoxStyle = null;
+        if (deferred.style !== undefined)
+            Main.layoutManager.panelBox?.set_style(deferred.style);
+        this._panel.set({translation_x: 0, translation_y: 0, scale_x: 1});
+        if (this._motionPivot)
+            this._panel.set_pivot_point(...this._motionPivot);
+        this._motionPivot = null;
+        this._alignBlurGroups();
+    }
+
     _resetMotion() {
         const panel = this._panel;
-        if (!panel || !this._morphing)
+        if (!panel)
             return;
+        if (!this._morphing) {
+            this._commitDeferredBoxStyle();
+            return;
+        }
         this._morphing = false;
         this._stopShapeWatch();
         for (const name of MORPH_PROPERTIES)
             panel.remove_transition(name);
         panel.set({translation_x: 0, translation_y: 0, scale_x: 1});
+        this._commitDeferredBoxStyle();
         this._finishMotion();
     }
 
@@ -295,6 +374,12 @@ export class FloatingPanel {
         this._shapeMorph = null;
         if (morph)
             this._paintShape(morph.end, morph);
+        if (this._deferredBoxStyle) {
+            if (!this._nativeSizeBusy?.(Main.layoutManager.primaryMonitor?.index))
+                this._commitDeferredBoxStyle();
+            this._islands?.settled();
+            return;
+        }
         if (this._motionPivot)
             this._panel.set_pivot_point(...this._motionPivot);
         this._motionPivot = null;
@@ -312,9 +397,10 @@ export class FloatingPanel {
     _stepShape(morph) {
         if (morph !== this._shapeMorph || !this._morphing)
             return;
-        const dx = morph.scale - 1;
-        const remaining = Math.abs(dx) > 1e-6 ? (this._panel.scale_x - 1) / dx :
-            Math.abs(morph.y) > 1e-6 ? this._panel.translation_y / morph.y : 0;
+        const dx = morph.scale - (morph.toScale ?? 1);
+        const dy = morph.y - (morph.toY ?? 0);
+        const remaining = Math.abs(dx) > 1e-6 ? (this._panel.scale_x - (morph.toScale ?? 1)) / dx :
+            Math.abs(dy) > 1e-6 ? (this._panel.translation_y - (morph.toY ?? 0)) / dy : 0;
         const t = 1 - Math.max(0, Math.min(1, remaining));
         this._paintShape(Math.round((morph.start + (morph.end - morph.start) * t) * 2) / 2, morph);
     }
@@ -345,7 +431,7 @@ export class FloatingPanel {
         }
         // As margens do actor são ignoradas pelo painel no GNOME 51 (confirmado no journal); o
         // `padding` do contentor (panelBox) é respeitado pelo St e conta para a área de trabalho.
-        box?.set_style(`${this._saved.boxStyle ?? ''} padding: ${this._settings.floatingPanelTop}px ${MARGIN_SIDE}px ${this._settings.floatingPanelBottom}px ${MARGIN_SIDE}px;`);
+        this._setBoxStyle(`${this._saved.boxStyle ?? ''} padding: ${this._settings.floatingPanelTop}px ${MARGIN_SIDE}px ${this._settings.floatingPanelBottom}px ${MARGIN_SIDE}px;`);
         const islands = this._settings.floatingPanelIslands && PanelIslands.supported(panel);
         if (islands) {
             this._blurRestore();
@@ -453,7 +539,7 @@ export class FloatingPanel {
             return;
         this._blurRestore();
         panel.set_style(saved.style);
-        Main.layoutManager.panelBox?.set_style(saved.boxStyle);
+        this._setBoxStyle(saved.boxStyle);
         [panel._leftCorner, panel._rightCorner].forEach((corner, i) => {
             if (corner && saved.corners[i])
                 corner.show();

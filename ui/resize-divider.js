@@ -499,31 +499,13 @@ export class ResizeDivider {
                         return Clutter.EVENT_PROPAGATE;
                     });
                 }
-                if (Clutter.PanGesture) {
-                    const pan = new Clutter.PanGesture();
-                    pan.set_begin_threshold(0);
-                    pan.set_required_button?.(1);
-                    pan.set_max_n_points?.(1);
-                    pan.connect('recognize', () => this._beginPan(entry, pan));
-                    pan.connect('pan-update', () => this._updatePan(entry, pan));
-                    pan.connect('end', () => this._completePan(entry, true));
-                    pan.connect('cancel', () => this._completePan(entry, false));
-                    actor.add_action(pan);
-                    entry.pan = pan;
-                    actor.connect('key-press-event', (_a,e) => {
-                        if (this._grab?.entry === entry && e.get_key_symbol() === Clutter.KEY_Escape) {
-                            this._finish(false);
-                            pan.cancel?.();
-                            return Clutter.EVENT_STOP;
-                        }
-                        return Clutter.EVENT_PROPAGATE;
-                    });
-                } else {
-                    actor.connect('button-press-event', (_a,e) => this._begin(entry, e));
-                    actor.connect('captured-event', (_a,e) => this._event(entry, e));
-                    for (const signal of ['motion-event', 'button-release-event', 'key-press-event'])
-                        actor.connect(signal, (_a,e) => this._event(entry, e));
-                }
+                actor.connect('captured-event', (_a,event) => this._event(entry, event));
+                actor.connect('button-press-event', (_a,event) => this._begin(entry, event));
+                actor.connect('touch-event', (_a,event) => {
+                    if (event.type() === Clutter.EventType.TOUCH_BEGIN)
+                        return this._begin(entry, event);
+                    return Clutter.EVENT_PROPAGATE;
+                });
             }
             entry.edge = edge;
             const key = [r.x,r.y,r.width,r.height].join(',');
@@ -536,58 +518,6 @@ export class ResizeDivider {
         }
     }
 
-    _beginPan(entry, pan) {
-        if (this._grab)
-            return;
-        try {
-            this.visual.reset();
-            const p = pan.get_begin_centroid_abs();
-            if (!p || !this._manager.beginDivider(entry.edge, {x:p.x,y:p.y}))
-                return;
-            // Same stage grab as GNOME's own slider. PanGesture owns the sequence.
-            const stage = global.stage;
-            const oldFocus = stage.get_key_focus();
-            const grab = stage.grab(entry.actor);
-            if (!grab) {
-                this._finish(false);
-                return;
-            }
-            this._grab = {grab, entry, stage, oldFocus, watchId:0};
-            stage.set_key_focus(entry.actor);
-            this._grab.watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 160, () => {
-                if (this._grab?.grab !== grab)
-                    return GLib.SOURCE_REMOVE;
-                if (grab.is_revoked?.()) {
-                    this._grab.watchId = 0;
-                    this._finish(false);
-                    return GLib.SOURCE_REMOVE;
-                }
-                return GLib.SOURCE_CONTINUE;
-            });
-            this._syncGrip(entry);
-            if (this._debug())
-                console.log('[auto-tiler] divisória elástica: arrasto iniciado');
-            this._updatePan(entry, pan);
-            return Clutter.EVENT_STOP;
-        } catch (e) {
-            this._finish(false);
-            console.error('[auto-tiler] divisória elástica:', e);
-        }
-    }
-
-    _updatePan(entry, pan) {
-        if (this._grab?.entry !== entry)
-            return;
-        try {
-            const p = pan.get_centroid_abs();
-            if (p)
-                this._updateGrip(entry, {x:p.x,y:p.y});
-        } catch (e) {
-            this._finish(false);
-            console.error('[auto-tiler] divisória elástica:', e);
-        }
-    }
-
     _updateGrip(entry, point) {
         const delta = this._manager.updateDivider(point) ?? 0;
         // Move only the visual: keep the original hit strip alive for the
@@ -596,42 +526,48 @@ export class ResizeDivider {
             entry.edge.axis === 'y' ? delta : 0, 0);
     }
 
-    _completePan(entry, commit) {
-        if (this._grab?.entry !== entry)
-            return;
-        this._finish(commit);
-    }
-
     _begin(entry, event) {
-        if (this._grab || event.get_button() !== (Clutter.BUTTON_PRIMARY ?? 1))
+        const touch = event.type() === Clutter.EventType.TOUCH_BEGIN;
+        const sequence = touch ? event.get_event_sequence?.() : null;
+        const stage = global.stage;
+        if (this._grab || this._destroying || stage.get_grab_actor?.() ||
+            (touch ? sequence == null : event.get_button() !== (Clutter.BUTTON_PRIMARY ?? 1)))
             return Clutter.EVENT_PROPAGATE;
         try {
-            this.visual.reset();
             const [x,y] = event.get_coords();
             if (!this._manager.beginDivider(entry.edge, {x,y}))
                 return Clutter.EVENT_PROPAGATE;
-            const grab = Main.pushModal(entry.actor);
+            // Cancel a pending native release or earlier elastic handoff.
+            this.interrupt();
+            const oldFocus = stage.get_key_focus();
+            const grab = stage.grab(entry.actor);
             if (grab)
-                this._grab = {grab, entry, watchId:0, sawButton:false};
-            if (!grab || grab.is_revoked?.() || grab.get_seat_state?.() === 0) {
+                this._grab = {grab, entry, stage, oldFocus, sequence, watchId:0, noButton:0};
+            if (!grab || grab.is_revoked?.()) {
                 this._finish(false);
                 return Clutter.EVENT_PROPAGATE;
             }
-            this._grab.watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 160, () => {
-                if (this._grab?.grab !== grab)
+            stage.set_key_focus(entry.actor);
+            const state = this._grab;
+            state.watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+                if (this._grab !== state)
                     return GLib.SOURCE_REMOVE;
-                const [, , modifiers] = global.get_pointer();
-                const button = Clutter.ModifierType.BUTTON1_MASK;
-                const pressed = Boolean(button && (modifiers & button));
-                this._grab.sawButton ||= pressed;
-                if (grab.is_revoked?.() || (this._grab.sawButton && !pressed)) {
-                    this._grab.watchId = 0;
-                    this._finish(false); // lost release, don't leave a modal grab active
+                const superseded = stage.get_grab_actor && stage.get_grab_actor() !== entry.actor;
+                const mask = Clutter.ModifierType.BUTTON1_MASK;
+                if (!touch && mask) {
+                    const [, , modifiers] = global.get_pointer();
+                    state.noButton = modifiers & mask ? 0 : state.noButton + 1;
+                }
+                if (grab.is_revoked?.() || superseded || state.noButton >= 2) {
+                    state.watchId = 0;
+                    this._finish(false);
                     return GLib.SOURCE_REMOVE;
                 }
                 return GLib.SOURCE_CONTINUE;
             });
             this._syncGrip(entry);
+            if (this._debug())
+                console.log('[auto-tiler] divisória elástica: arrasto iniciado');
             return Clutter.EVENT_STOP;
         } catch (e) {
             this._finish(false);
@@ -641,20 +577,31 @@ export class ResizeDivider {
     }
 
     _event(entry, event) {
-        if (this._grab?.entry !== entry)
+        const state = this._grab;
+        if (state?.entry !== entry)
             return Clutter.EVENT_PROPAGATE;
         try {
             const kind = event.type();
-            if (kind === Clutter.EventType.MOTION || (kind === Clutter.EventType.BUTTON_RELEASE &&
-                event.get_button() === (Clutter.BUTTON_PRIMARY ?? 1))) {
+            const type = Clutter.EventType;
+            if (kind === type.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+                this._finish(false);
+            } else if (state.sequence != null) {
+                if (event.get_event_sequence?.() !== state.sequence)
+                    return Clutter.EVENT_STOP;
+                if (kind === type.TOUCH_CANCEL) {
+                    this._finish(false);
+                } else if (kind === type.TOUCH_UPDATE || kind === type.TOUCH_END) {
+                    const [x,y] = event.get_coords();
+                    this._updateGrip(entry, {x,y});
+                    if (kind === type.TOUCH_END)
+                        this._finish(true);
+                }
+            } else if (kind === type.MOTION ||
+                (kind === type.BUTTON_RELEASE && event.get_button() === (Clutter.BUTTON_PRIMARY ?? 1))) {
                 const [x,y] = event.get_coords();
                 this._updateGrip(entry, {x,y});
-                if (kind === Clutter.EventType.BUTTON_RELEASE)
+                if (kind === type.BUTTON_RELEASE)
                     this._finish(true);
-            } else if (kind === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
-                this._finish(false);
-            } else if (kind === Clutter.EventType.TOUCH_CANCEL) {
-                this._finish(false);
             }
         } catch (e) {
             this._finish(false);
@@ -670,16 +617,15 @@ export class ResizeDivider {
             if (captured) {
                 if (captured.watchId)
                     GLib.Source.remove(captured.watchId);
-                captured.entry.hovered = false;
-                captured.entry.mark.hide();
-                captured.entry.mark.set_translation(0, 0, 0);
-                if (captured.stage) {
-                    captured.grab.dismiss();
-                    if (captured.stage.get_key_focus() === captured.entry.actor)
-                        captured.stage.set_key_focus(captured.oldFocus?.mapped ? captured.oldFocus : null);
-                } else {
-                    Main.popModal(captured.grab);
-                }
+                const {entry,stage,oldFocus,grab} = captured;
+                // Always release the input before touching the decoration.
+                const focused = stage.get_key_focus() === entry.actor;
+                grab.dismiss();
+                if (focused && stage.get_key_focus() === entry.actor)
+                    stage.set_key_focus(oldFocus?.mapped ? oldFocus : null);
+                entry.hovered = false;
+                entry.mark.hide();
+                entry.mark.set_translation(0, 0, 0);
             }
         } finally {
             this._manager.endDivider(commit);

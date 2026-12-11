@@ -12,7 +12,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {WallpaperColors} from './wallpaper-colors.js';
-import {gradientAt, parseColor, perimeterPoints, phaseAt} from '../lib/border-path.js';
+import {parseColor, perimeterPoints, phaseAt, strokeGradient} from '../lib/border-path.js';
 import {motionEnabled, transformedFrame, travelDuration} from '../lib/motion.js';
 
 const FRAME_MS = 33;
@@ -50,7 +50,7 @@ export class FocusBorder {
         this._timerId = 0;
         this._guardId = 0;
         this._wobbleWaitId = 0;
-        this._wallpaper = new WallpaperColors(() => this._update());
+        this._wallpaper = new WallpaperColors(() => this._refreshPaint());
         this._points = null;
         this._pointsKey = '';
 
@@ -87,15 +87,24 @@ export class FocusBorder {
         this._listen(global.workspace_manager, 'workspace-switched', () => this._update());
         this._listen(Main.overview, 'showing', () => this._update());
         this._listen(Main.overview, 'hidden', () => this._update());
-        this._listen(this._system, 'notify::enable-animations', () => this._update());
+        this._listen(this._system, 'notify::enable-animations', () => this._refreshPaint());
         if (St.ReducedMotion)
-            this._listen(this._system, 'notify::reduced-motion', () => this._update());
-        this._changedId = settings.gsettings.connect('changed', () => this._update());
+            this._listen(this._system, 'notify::reduced-motion', () => this._refreshPaint());
+        this._changedId = settings.gsettings.connect('changed', (_settings, key) => {
+            if (key.startsWith('focus-border-') || key === 'animations-enabled' || key === 'tiling-enabled')
+                this._refreshPaint();
+        });
         this._follow();
     }
 
     _motion() {
         return motionEnabled(this._settings, this._system, St.ReducedMotion?.REDUCE);
+    }
+
+    _refreshPaint() {
+        this._colorCache = null;
+        this._area.queue_repaint();
+        this._update();
     }
 
     _hideArea() {
@@ -279,6 +288,12 @@ export class FocusBorder {
         return left;
     }
 
+    monitorChanged() {
+        this._hideArea();
+        this._pointsKey = '';
+        this._updateLater();
+    }
+
     _updateLater(hide = false) {
         if (hide)
             this._area.hide(); // evita um actor solto durante mudanças de estado do Mutter
@@ -427,7 +442,8 @@ export class FocusBorder {
             this._raise(actor);
             this._area.show();
             this._applyOpacity(win, actor, wasVisible);
-            this._area.queue_repaint();
+            if (!wasVisible)
+                this._area.queue_repaint();
             this._syncTimer();
             this._startGuard();
         } catch {
@@ -440,6 +456,13 @@ export class FocusBorder {
     colors() {
         const wall = this._settings.focusBorderWallpaper ? this._wallpaper?.colors : null;
         return wall ?? {c1: this._settings.focusBorderColor, c2: this._settings.focusBorderColor2};
+    }
+
+    _paintColors() {
+        const {c1, c2} = this.colors();
+        if (this._colorCache?.c1 !== c1 || this._colorCache?.c2 !== c2)
+            this._colorCache = {c1,c2,first:parseColor(c1),second:parseColor(c2)};
+        return this._colorCache;
     }
 
     _syncTimer() {
@@ -505,26 +528,14 @@ export class FocusBorder {
                 this._points = perimeterPoints(width - lw, height - lw, radius);
                 this._pointsKey = key;
             }
-            const colors = this.colors();
-            const c1 = parseColor(colors.c1);
-            const c2 = parseColor(colors.c2);
+            const {first, second} = this._paintColors();
             const phase = this._motion() ? phaseAt(GLib.get_monotonic_time() / 1000, this._settings.focusBorderSpeed) : 0;
-            const pts = this._points;
-            const n = pts.length;
 
             cr.translate(lw / 2, lw / 2);
             cr.setLineWidth(lw);
             cr.setLineCap(1); // ROUND: sem emendas entre segmentos
             cr.setLineJoin(1);
-            for (let i = 0; i < n; i++) {
-                const a = pts[i];
-                const b = pts[(i + 1) % n];
-                const col = gradientAt(c1, c2, (i + 0.5) / n, phase);
-                cr.setSourceRGBA(col.r, col.g, col.b, col.a);
-                cr.moveTo(a.x, a.y);
-                cr.lineTo(b.x, b.y);
-                cr.stroke();
-            }
+            strokeGradient(cr, this._points, first, second, phase);
         } catch (e) {
             console.error('[auto-tiler]', e);
         } finally {

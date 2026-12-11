@@ -8,24 +8,38 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {getLoginManager} from 'resource:///org/gnome/shell/misc/loginManager.js';
 
+import {dockArrivalFrameReady} from './lib/dock-workspace-move.js';
 import {EffectsController} from './lib/effects.js';
 import {moveToLaunchWorkspace} from './lib/fullscreen-launch.js';
 import {TilerSettings} from './lib/settings.js';
 import {StartupGuard} from './lib/startup.js';
+import {WakeRecovery} from './lib/wake-recovery.js';
 import {WindowManager} from './lib/window-manager.js';
+import {addDialogPositionConstraint} from './ui/dialog-constraint.js';
+import {DockWorkspaceMove} from './ui/dock-workspace-move.js';
 import {DesktopEffects} from './ui/desktop-effects.js';
 import {OverviewClarity} from './ui/overview-clarity.js';
 import {DropHint} from './ui/drop-hint.js';
 import {FloatingPanel} from './ui/floating-panel.js';
 import {NativeEffects} from './ui/native-effects.js';
+import {attachSnapshotCorners, warmSnapshotCorners} from './ui/snapshot-corners.js';
 import {FocusBorder} from './ui/focus-border.js';
 import {QuickSettingsToggle} from './ui/quick-settings.js';
 import {RestoreLayoutButton} from './ui/restore-button.js';
 import {ResizeDivider} from './ui/resize-divider.js';
 import {SendBackButton} from './ui/send-back-button.js';
 import {WorkspaceNumbers} from './ui/workspace-numbers.js';
+import {SystemMonitor} from './ui/system-monitor.js';
+import {TaskbarSkin} from './ui/taskbar-skin.js';
+import {UnifiedTaskbar} from './ui/unified-taskbar.js';
 import {WindowAnimator} from './ui/window-animator.js';
+import {startLayoutWobble} from './ui/layout-wobble.js';
+import {TabSwitchMotion} from './ui/tab-switch-motion.js';
+import {TabGroupBadge} from './ui/tab-group-badge.js';
+import {WindowTabKeys} from './ui/window-tab-keys.js';
+import {WindowTabsMenu} from './ui/window-tabs.js';
 
 function resizeSides(op) {
     const name = ['N','NE','E','SE','S','SW','W','NW'].find(n =>
@@ -48,34 +62,145 @@ export default class AutoTilerExtension extends Extension {
         } catch (e) {
             console.error('[auto-tiler]', e);
         }
+        this._wakeRecovery = new WakeRecovery({
+            ready: () => this._full && Main.sessionMode.currentMode === 'user',
+            addTimeout: (ms, fn) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                fn();
+                return GLib.SOURCE_REMOVE;
+            }),
+            removeTimeout: id => GLib.Source.remove(id),
+            pause: () => this._prepareSuspend(),
+            recover: step => this._recoverResume(step),
+            logError: error => console.error('[auto-tiler] suspensão:', error),
+        });
+        try {
+            this._loginManager = getLoginManager();
+            this._sleepId = this._loginManager.connect('prepare-for-sleep', (_manager, sleeping) =>
+                this._wakeRecovery?.sleepChanged(sleeping));
+            if (this._loginManager.preparingForSleep)
+                this._wakeRecovery.sleepChanged(true);
+        } catch (error) {
+            console.error('[auto-tiler] aviso de suspensão:', error);
+        }
+        this._returningFromLock = false;
+        this._unlockStartId = 0;
+        this._shieldActor = Main.screenShield?.actor ?? null;
+        this._shieldId = this._shieldActor?.connect('notify::visible', () => {
+            if (this._returningFromLock)
+                this._syncMode();
+        }) ?? 0;
         this._modeId = Main.sessionMode.connect('updated', () => this._syncMode());
         this._syncMode();
     }
 
     _syncMode() {
-        const locked = Main.sessionMode.currentMode === 'unlock-dialog';
+        const mode = Main.sessionMode.currentMode;
+        const locked = mode === 'unlock-dialog';
         try {
-            if (locked && this._full)
-                this._stopFull();
-            else if (!locked && !this._full)
-                this._startFull();
+            if (locked) {
+                this._returningFromLock = true;
+                this._cancelUnlockStart();
+                if (this._full)
+                    this._stopFull();
+            } else if (mode === 'user' && !this._full) {
+                if (!this._returningFromLock) {
+                    this._startFull();
+                } else if (!this._shieldActor?.visible && !this._unlockStartId) {
+                    // Shell switches to 'user' before the lock curtain is offstage.
+                    // Give the desktop its first frames before rebuilding our UI.
+                    this._unlockStartId = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, 120, () => {
+                        this._unlockStartId = 0;
+                        if (!this._settings || this._full || Main.sessionMode.currentMode !== 'user' ||
+                            this._shieldActor?.visible)
+                            return GLib.SOURCE_REMOVE;
+                        this._returningFromLock = false;
+                        try { this._startFull(true); } catch (e) { console.error('[auto-tiler]', e); }
+                        this._numbers?.refresh(false);
+                        this._wakeRecovery?.modeChanged();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+            } else if (mode !== 'user') {
+                this._cancelUnlockStart();
+            }
         } catch (e) {
             console.error('[auto-tiler]', e);
         }
-        this._numbers?.refresh(locked);
+        this._numbers?.refresh(locked || this._returningFromLock);
+        this._wakeRecovery?.modeChanged();
     }
 
-    _startFull() {
+    _cancelUnlockStart() {
+        if (this._unlockStartId)
+            GLib.Source.remove(this._unlockStartId);
+        this._unlockStartId = 0;
+    }
+
+    _prepareSuspend() {
+        // Every step cleans up the effects it owns, without changing GNOME settings.
+        for (const stop of [
+            () => this._tabsMenu?.close(),
+            () => this._tabSwitchMotion?.cancel(),
+            () => this._desktopEffects?.interrupt(),
+            () => this._nativeEffects?.interrupt(),
+            () => this._ui?.find(piece => piece instanceof FloatingPanel)?.interrupt(),
+            () => this._manager?.quiesceForSleep(),
+        ]) {
+            try { stop(); } catch (error) { console.error('[auto-tiler] suspensão:', error); }
+        }
+    }
+
+    _recoverResume(step) {
+        // Layout and chrome are independent: a third-party panel error
+        // must not prevent recovery of the windows.
+        for (const refresh of [
+            () => this._manager?.recoverAfterSleep(step === 0),
+            () => {
+                const panel = this._ui?.find(piece => piece instanceof FloatingPanel);
+                if (step === 0)
+                    panel?.wakeRefresh();
+                else
+                    panel?.refresh();
+            },
+            () => this._numbers?.refresh(false),
+            () => this._resizeDivider?.refresh(),
+            () => this._tabBadge?.refresh(),
+        ]) {
+            try { refresh(); } catch (error) { console.error('[auto-tiler] retoma:', error); }
+        }
+    }
+
+    _resetMonitorVisuals() {
+        for (const reset of [
+            () => this._tabsMenu?.close(),
+            () => this._tabSwitchMotion?.cancel(),
+            () => this._nativeEffects?.interrupt(),
+            () => this._desktopEffects?.interrupt(),
+            () => this._focusBorder?.monitorChanged(),
+            () => this._dropHint?.hide(true),
+        ]) {
+            try { reset(); } catch (error) { console.error('[auto-tiler] mudança de monitor:', error); }
+        }
+    }
+
+    _startFull(afterUnlock = false) {
         this._full = true;
-        this._animator = new WindowAnimator(() =>
-            this._settings.animationsEnabled && this._settings.wobblyLayout);
+        this._cornerWarmup = warmSnapshotCorners();
+        this._animator = new WindowAnimator((_win, actor) =>
+            this._settings.animationsEnabled && this._settings.wobblyLayout &&
+            !this._startupGuard.active() && !this._desktopEffects?.wobbling(actor) &&
+            !this._desktopEffects?.owns(actor),
+        (win, actor, transition, from, to, enabled) =>
+            startLayoutWobble(win, actor, transition, from, to, enabled,
+                window => this._focusBorder?.createWobbleOutline(window)));
         this._dropHint = null;
         this._resizeDivider = null;
         this._manager = new WindowManager(this._createHost(), this._settings);
         console.log(`[auto-tiler] v${this.metadata['version-name']} activada; tiling=${this._settings.tilingEnabled}, ` +
             `limite=${this._settings.maxWindows}`);
-        this._manager.enable(this._savedOrder ?? [], this._savedFullscreen ?? []);
+        this._manager.enable(this._savedOrder ?? [], this._savedFullscreen ?? [], this._savedResumeState, {afterUnlock});
         this._savedFullscreen = null;
+        this._savedResumeState = null;
         this._healId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
             this._manager?.heal();
             return GLib.SOURCE_CONTINUE;
@@ -98,7 +223,10 @@ export default class AutoTilerExtension extends Extension {
             logError: error => console.error('[auto-tiler]', error),
         }, this._settings, () => this._manager?.hasFullscreen() ?? false);
         this._unsubscribeEffects = this._manager.onStateChanged(() => this._effects?.sync());
-        this._effectsChangedId = this._settings.gsettings.connect('changed', () => this._effects?.sync());
+        this._effectsChangedId = this._settings.gsettings.connect('changed', (_settings, key) => {
+            if (['manage-effect-extensions', 'effects-in-fullscreen', 'effect-extensions', 'tiling-enabled'].includes(key))
+                this._effects?.sync();
+        });
         // O Shell avisa directamente quando um monitor entra/sai de fullscreen.
         this._fullscreenId = global.display.connect('in-fullscreen-changed', () => this._syncEffectsLater());
         this._effectsIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
@@ -111,27 +239,69 @@ export default class AutoTilerExtension extends Extension {
         this._ui = [];
         for (const create of [
             () => new QuickSettingsToggle(this._settings.gsettings, this.path),
+            () => new TaskbarSkin(this._settings.gsettings, this.dir.get_child('taskbar-skin.css')),
+            () => new SystemMonitor(this._settings.gsettings, this.dir.get_child('icons').get_child('monitor')),
             () => new RestoreLayoutButton(this._manager, this._settings),
             () => new SendBackButton(this._manager),
+            () => new DockWorkspaceMove(
+                (win, workspace, origin) => this._manager?.moveFromDock(win, workspace, origin) ?? false,
+                (app, workspace) => this._manager?.selectTabFromDock(app, workspace) ?? false),
+            () => (this._tabSwitchMotion = new TabSwitchMotion({
+                allowed: () => this._settings.animationsEnabled && this._settings.tilingEnabled &&
+                    this._settings.windowTabsEnabled && !this._startupGuard.active() && !this._manager?.monitorSettling &&
+                    !Main.overview.visible && !Main.overview.animationInProgress && this._animator.allowed(),
+                duration: () => this._settings.animationDuration,
+                changed: () => this._tabBadge?.refresh(),
+                panelInset: (monitor, area) =>
+                    this._ui?.find(piece => piece instanceof FloatingPanel)?.dockedInset(monitor, area) ?? 0,
+            })),
+            () => (this._tabsMenu = new WindowTabsMenu(this._manager, () => this._tabBadge?.refresh())),
+            () => (this._tabBadge = new TabGroupBadge(this._manager,
+                () => this._tabsMenu?.isOpen || this._tabSwitchMotion?.active)),
             () => new FloatingPanel(this._settings, {
                 startupBusy: () => this._startupGuard.active(),
                 pendingOpeningUnmaximize: win => this._manager?.hasPendingOpeningUnmaximize(win) ?? false,
+                nativeSizeBusy: monitor => this._nativeEffects?.nativeSizeBusy(monitor, true) ?? false,
             }),
+            () => (this._unifiedTaskbar = new UnifiedTaskbar(this._settings.gsettings, {
+                moveWindow: (win, workspace, origin) =>
+                    this._manager?.moveFromDock(win, workspace, origin) ?? false,
+                selectTab: (app, workspace) => this._manager?.selectTabFromDock(app, workspace) ?? false,
+                nativeSizeBusy: monitor => this._nativeEffects?.nativeSizeBusy(monitor, true) ?? false,
+                beforeActivate: () => this._ui?.find(piece => piece instanceof FloatingPanel)?.setSuppressed(true),
+                onActiveChanged: active => {
+                    this._taskbarOwnsPanel = active;
+                    if (this._full) {
+                        this._ui?.find(piece => piece instanceof FloatingPanel)?.setSuppressed(active);
+                        this._manager?.scheduleLayout();
+                    }
+                },
+            })),
             () => new OverviewClarity(this._settings.gsettings, Main.overview, global.window_manager,
                 () => global.get_window_actors()),
             () => (this._desktopEffects = new DesktopEffects(this._settings.gsettings,
                 win => this._animator.cancel(win), win => this._focusBorder?.createWobbleOutline(win),
-                win => this._dockIconsFor(win))),
-            () => new NativeEffects(this._settings, win => this._manager?.restoreSolo(win) ?? false,
+                win => this._dockIconsFor(win), () => this._manager?.monitorSettling ?? false)),
+            () => (this._nativeEffects = new NativeEffects(this._settings, win => this._manager?.restoreSolo(win) ?? false,
                 win => this._manager?.soloRestoreTarget(win) ?? null,
                 () => this._startupGuard.active(),
                 (actor,rect,restoring,enteringFullscreen,leavingFullscreen) =>
                     this._desktopEffects?.requestSizeWobble(actor,rect,restoring,
                         enteringFullscreen,leavingFullscreen) ?? false,
-                win => this._manager?.claimDockAutoUnmaximize(win) ?? false),
+                win => this._manager?.claimDockAutoUnmaximize(win) ?? false,
+                () => {
+                    if (!this._full)
+                        return;
+                    this._ui?.find(piece => piece instanceof FloatingPanel)?.refresh();
+                    this._unifiedTaskbar?.refresh();
+                    this._manager?.scheduleLayout();
+                },
+                win => this._manager?.restoreTiled(win) ?? false,
+                (snapshot, duration) => this._desktopEffects?.decorateSizeSnapshot(snapshot, duration),
+                attachSnapshotCorners, () => this._manager?.monitorSettling ?? false)),
             () => (this._resizeDivider = new ResizeDivider(this._manager,
                 () => this._settings.resizeJelly && this._settings.animationsEnabled &&
-                    !Main.layoutManager._startingUp && this._animator.allowed(),
+                    !Main.layoutManager._startingUp && !this._manager?.monitorSettling && this._animator.allowed(),
                 () => this._settings.debugLog, {
                     showGrip: () => this._settings.resizeGrip, settings: this._settings.gsettings, resizeSides,
                     gripInsets: edge => {
@@ -140,13 +310,13 @@ export default class AutoTilerExtension extends Extension {
                         return [edge.id === focus ? width : 0, edge.other === focus ? width : 0];
                     },
                     reflowAllowed: () => this._settings.animationsEnabled &&
-                        !this._startupGuard.active() && this._animator.allowed(),
+                        !this._startupGuard.active() && !this._manager?.monitorSettling && this._animator.allowed(),
                 })),
             () => (this._focusBorder = new FocusBorder(this._settings, win =>
                 Boolean(this._resizeDivider?.visual.has(win) || this._animator?.isRunning(win) ||
                     this._animator?.continuityFrame(win)),
                 win => this._animator?.continuityFrame(win),
-                actor => this._desktopEffects?.wobbling(actor) ?? false)),
+                actor => this._desktopEffects?.wobbling(actor) || this._animator?.wobbling(actor))),
             () => {
                 const border = this._ui.find(piece => piece instanceof FocusBorder);
                 this._dropHint = new DropHint(this._settings, () => border?.colors() ??
@@ -174,6 +344,25 @@ export default class AutoTilerExtension extends Extension {
             bind(`swap-${dir}`, () => this._manager?.swapDirection(dir));
         bind('focus-next', () => this._manager?.focusNext());
         bind('toggle-pin', () => this._manager?.togglePin());
+        bind('next-window-tab', () => this._manager?.tabAction('next'));
+        try {
+            this._ui.push(new WindowTabKeys(() => this._manager?.canCycleTabs() ?? false,
+                direction => this._manager?.tabAction(direction) ?? false, {
+                    settings: this._settings.gsettings,
+                    canOpen: () => {
+                        const state = this._manager?.tabActions();
+                        return Boolean(this._tabsMenu && (state?.tabs.length || state?.candidates.length));
+                    },
+                    open: () => {
+                        if (this._tabsMenu?.open())
+                            this._tabBadge?.refresh();
+                    },
+                }));
+        } catch (e) {
+            console.error('[auto-tiler]', e);
+        }
+        if (afterUnlock && !this._wakeRecovery?.blocked)
+            this._manager?.scheduleLayout();
     }
 
     /** Depois do Shell actualizar o estado dos monitores (o seu handler corre antes do nosso idle). */
@@ -193,8 +382,22 @@ export default class AutoTilerExtension extends Extension {
         if (this._modeId)
             Main.sessionMode.disconnect(this._modeId);
         this._modeId = 0;
+        this._cancelUnlockStart();
+        if (this._shieldId)
+            this._shieldActor?.disconnect(this._shieldId);
+        this._shieldId = 0;
+        this._shieldActor = null;
+        this._returningFromLock = false;
+        if (this._sleepId)
+            this._loginManager.disconnect(this._sleepId);
+        this._sleepId = 0;
+        this._loginManager = null;
+        this._wakeRecovery?.destroy();
+        this._wakeRecovery = null;
         this._stopFull();
+        this._savedResumeState = null;
         this._savedFullscreen = null;
+        this._dockManualWorkspaces = null;
         this._numbers?.destroy();
         this._numbers = null;
         this._keyboard = null;
@@ -206,13 +409,16 @@ export default class AutoTilerExtension extends Extension {
         if (!this._full)
             return;
         this._full = false;
+        this._cornerWarmup?.();
+        this._cornerWarmup = null;
         if (this._healId)
             GLib.Source.remove(this._healId);
         this._healId = 0;
         Main.wm.removeKeybinding('toggle-float');
         Main.wm.removeKeybinding('toggle-tiling');
         Main.wm.removeKeybinding('restore-layout');
-        for (const name of ['swap-left', 'swap-right', 'swap-up', 'swap-down', 'focus-next', 'toggle-pin'])
+        for (const name of ['swap-left', 'swap-right', 'swap-up', 'swap-down', 'focus-next', 'toggle-pin',
+            'next-window-tab'])
             Main.wm.removeKeybinding(name);
 
         for (const piece of this._ui ?? []) {
@@ -223,10 +429,16 @@ export default class AutoTilerExtension extends Extension {
             }
         }
         this._ui = null;
+        this._unifiedTaskbar = null;
+        this._taskbarOwnsPanel = false;
         this._desktopEffects = null;
+        this._nativeEffects = null;
         this._focusBorder = null;
         this._dropHint = null;
         this._resizeDivider = null;
+        this._tabsMenu = null;
+        this._tabSwitchMotion = null;
+        this._tabBadge = null;
 
         if (this._fullscreenId)
             global.display.disconnect(this._fullscreenId);
@@ -247,6 +459,7 @@ export default class AutoTilerExtension extends Extension {
 
         this._savedOrder = this._manager?.exportOrder() ?? this._savedOrder;
         this._savedFullscreen = this._manager?.exportFullscreenWorkspaces() ?? null;
+        this._savedResumeState = this._manager?.exportSessionLayout() ?? null;
         this._manager?.destroy();
         this._manager = null;
         this._animator?.cancelAll();
@@ -291,6 +504,8 @@ export default class AutoTilerExtension extends Extension {
     }
 
     _dockIconsFor(win) {
+        if (this._taskbarOwnsPanel)
+            return this._unifiedTaskbar?.iconsFor(win) ?? [];
         const matches = [];
         try {
             const app = Shell.WindowTracker.get_default().get_window_app(win);
@@ -329,10 +544,14 @@ export default class AutoTilerExtension extends Extension {
             display: global.display,
             shellWm: global.window_manager,
             workspaceManager: global.workspace_manager,
+            dockManualWorkspaces: this._dockManualWorkspaces ??= new WeakMap(),
+            activeMonitor: () => global.display.get_current_monitor?.(),
             layoutManager: Main.layoutManager,
+            monitorVisualsChanged: () => this._resetMonitorVisuals(),
             windowTypeNormal: Meta.WindowType.NORMAL,
             dialogTypes: [Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG],
             monitorGeometry: monitor => Main.layoutManager.monitors[monitor],
+            addDialogPositionConstraint: (win, position) => addDialogPositionConstraint(win, position, error => console.error('[auto-tiler] seletor:', error)),
             addIdle: callback => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                 callback();
                 return GLib.SOURCE_REMOVE;
@@ -366,10 +585,12 @@ export default class AutoTilerExtension extends Extension {
                 timestamp: global.get_current_time(),
             }),
             activateWorkspace: workspace => workspace.activate(global.get_current_time()),
+            applicationInfo: win => Shell.WindowTracker.get_default().get_window_app(win)?.get_app_info(),
             inFullscreen: () => Main.layoutManager.monitors.some(m => m.inFullscreen),
             showDropHint: rect => this._dropHint?.show(rect),
             hideDropHint: () => this._dropHint?.hide(),
             overviewVisible: () => Main.overview.visible,
+            prepareTabSwitch: (before, after, slot) => this._tabSwitchMotion?.prepare(before, after, slot),
             dividersChanged: () => this._resizeDivider?.refresh(),
             dividerInterrupted: () => this._resizeDivider?.interrupt(),
             previewDivider: moves => this._resizeDivider?.visual.preview(moves),
@@ -428,13 +649,27 @@ export default class AutoTilerExtension extends Extension {
                 const [x, y] = global.get_pointer();
                 return {x, y};
             },
+            nativeSizeBusy: () => this._nativeEffects?.nativeSizeBusy() ?? false,
+            sleepPaused: () => this._wakeRecovery?.blocked ?? false,
+            monitorsReady: () => Main.layoutManager.monitors.some(m => m.width > 0 && m.height > 0),
             startupBusy: () => this._startupGuard.active(),
-            animationsAllowed: () => !this._startupGuard.active() && animator.allowed(),
+            animationsAllowed: () => !this._startupGuard.active() && !this._manager?.monitorSettling && animator.allowed(),
+            canStageDockArrival: win => {
+                const actor = win.get_compositor_private();
+                return Boolean(actor && typeof actor.connect === 'function' && !Main.overview.visible &&
+                    !Main.overview.animationInProgress && !actor.__animationInfo &&
+                    !Main.wm?._mapping?.has(actor) && !Main.wm?._unminimizing?.has(actor) &&
+                    !Main.wm?._minimizing?.has(actor) && !Main.wm?._destroying?.has(actor) &&
+                    !this._desktopEffects?.owns(actor) && !this._desktopEffects?.wobbling(actor));
+            },
+            dockArrivalReady: (win, target) => dockArrivalFrameReady(win.get_frame_rect(),
+                win.get_buffer_rect(), win.get_compositor_private(), target),
             wantsDockOpen: (win,allowMaximized) => this._desktopEffects?.wantsDockOpen(win,allowMaximized) ?? false,
             dockOpenBusy: (win,target) => this._desktopEffects?.dockOpenBusy(win,target) ?? false,
             openFromDock: win => this._desktopEffects?.openFromDock(win) ?? false,
             animateWindow: (win, from, to, ms, fade, soft, wait, visible) => {
-                if (!this._desktopEffects?.owns(win.get_compositor_private()))
+                const actor = win.get_compositor_private();
+                if (!this._desktopEffects?.owns(actor) && !this._desktopEffects?.wobbling(actor))
                     animator.animate(win, from, to, ms, fade, soft, wait, visible);
             },
             captureWindowInsets: win => animator.captureInsets(win),
@@ -459,6 +694,8 @@ export default class AutoTilerExtension extends Extension {
                 actor.set({scale_x: 1, scale_y: 1, translation_x: 0, translation_y: 0});
             },
             canCancelForStateChange: win => !win.get_compositor_private()?.__animationInfo,
+            // A barra única já reserva altura na área publicada pelo Mutter.
+            hasUnifiedTaskbar: () => this._taskbarOwnsPanel,
             // Altura da Dash to Dock em baixo no monitor principal (0 se não houver).
             dockHeight: () => {
                 try {
@@ -568,7 +805,7 @@ export default class AutoTilerExtension extends Extension {
             revealStuck: win => {
                 const actor = win.get_compositor_private();
                 if (!actor || this._desktopEffects?.owns(actor) || this._desktopEffects?.wobbling(actor) ||
-                    animator.isBusy(win) ||
+                    this._nativeEffects?.ownsSizeCover(actor) || animator.isBusy(win) ||
                     actor.opacity > 1 || !actor.visible)
                     return false;
                 actor.remove_all_transitions();
@@ -613,6 +850,7 @@ export default class AutoTilerExtension extends Extension {
             },
             cancelAnimation: win => animator.cancel(win),
             cancelAllAnimations: () => animator.cancelAll(),
+            tabsChanged: () => this._tabBadge?.refresh(),
             now: () => Math.floor(GLib.get_monotonic_time() / 1000),
             log: message => console.log('[auto-tiler]', message),
             logError: error => console.error('[auto-tiler]', error),

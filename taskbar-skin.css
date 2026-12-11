@@ -1,0 +1,55 @@
+/* Painted faces only; do not theme workspaces, wallpaper, app windows, the
+ * lock screen or generic dialogs. St ranks extension !important rules by
+ * specificity; keep the #uiGroup scope so BMS transparent presets don't win.
+ * Match the taskbar's 18px corner and neutral charcoal, with stronger tint on
+ * popovers for readability over a bright or heavily saturated backdrop. */
+#uiGroup.super-tiler-shell-skin .popup-menu-content,
+#uiGroup.super-tiler-shell-skin .quick-settings,
+#uiGroup.super-tiler-shell-skin .quick-toggle-menu,
+#uiGroup.super-tiler-shell-skin .app-folder-dialog,
+#uiGroup.super-tiler-shell-skin .app-folder-dialog.appfolder-dialogs-transparent,
+#uiGroup.super-tiler-shell-skin .app-folder-dialog.appfolder-dialogs-light,
+#uiGroup.super-tiler-shell-skin .app-folder-dialog.appfolder-dialogs-dark,
+#uiGroup.super-tiler-shell-skin .notification-banner,
+#uiGroup.super-tiler-shell-skin .osd-window,
+#uiGroup.super-tiler-shell-skin .switcher-list,
+#uiGroup.super-tiler-shell-skin .screenshot-ui-panel,
+#uiGroup.super-tiler-shell-skin .modal-dialog.run-dialog,
+#uiGroup.super-tiler-shell-skin .modal-dialog.end-session-dialog {
+    background: rgba(25, 30, 37, 0.94) !important;
+    border: 1px solid rgba(191, 212, 236, 0.34) !important;
+    border-radius: 18px !important;
+    color: #eef0fb !important;
+}
+
+/* The calendar's notification column is painted separately by both GNOME
+ * and recent Blur my Shell, so the outside tint alone doesn't tone it down. */
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-list,
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-view {
+    background: transparent !important;
+}
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-list .message,
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-view .message {
+    background: rgba(46, 51, 61, 0.94) !important;
+    border-color: rgba(191, 212, 236, 0.18) !important;
+    color: #eef0fb !important;
+}
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-list .message:hover,
+#uiGroup.super-tiler-shell-skin .datemenu-popover .message-view .message:hover {
+    background: rgba(59, 66, 78, 0.94) !important;
+}
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-menu-item,
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-inactive-menu-item {
+    color: #eef0fb;
+}
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-menu-item:insensitive,
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-inactive-menu-item:insensitive {
+    color: #a7adbd;
+}
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-menu-item:hover,
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-menu-item:focus {
+    background-color: rgba(224, 231, 255, 0.13);
+}
+#uiGroup.super-tiler-shell-skin .popup-menu-content .popup-sub-menu {
+    background: rgba(47, 53, 65, 0.9) !important;
+}
